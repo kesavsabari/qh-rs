@@ -34,6 +34,7 @@ const MAX_ITEMS: usize = 400;
 const MAX_LINE: u16 = 100;
 const HELP: &str = "/new <name> [profile]  new session (Ctrl+N: instant, auto-named)
 /new --worktree [name]  new tab in its own git worktree (branch qh/<name>)
+/fork [name | @msg]    fork this session into a new tab (from now or an earlier message)
 /worktree [name]       move this tab into its own git worktree
 /merge [--discard]     merge this worktree tab into its base branch (diff first), or throw it away
 /close (Ctrl+W)        close this session
@@ -65,11 +66,11 @@ Ctrl+Y  side chat (again: switch focus) · Ctrl+F  keep side chat in main";
 
 
 /// What the `/` autocomplete offers; custom commands are added from .qh/commands.
-const COMMANDS: [(&str, &str); 48] = [
+const COMMANDS: [(&str, &str); 49] = [
     ("/memory", "what qh remembers: list, open, edit, forget"),
     ("/btw", "side chat on a message; it isn't added to the main chat"),
     ("/model", "pick this tab's model"), ("/provider", "connect providers: sign in, keys"),
-    ("/new", "new session tab"), ("/worktree", "this tab in its own git worktree"),
+    ("/new", "new session tab"), ("/fork", "fork this session into a new tab"), ("/worktree", "this tab in its own git worktree"),
     ("/merge", "merge this worktree tab back (diff first)"), ("/merge --discard", "remove this worktree and its branch"),
     ("/close", "close this tab"), ("/mode", "ask · auto-edit · auto · plan"),
     ("/compact", "shrink the conversation"), ("/clear", "start this tab fresh"), ("/undo", "undo the agent's file changes"),
@@ -132,6 +133,8 @@ const SUBCOMMANDS: &[(&str, &str)] = &[
     ("/layout tabs", "one session at a time"),
     ("/layout grid", "all sessions side by side"),
     ("/new <name> [profile]", "open a new session tab"),
+    ("/fork <name>", "fork from the end of this chat into a new tab"),
+    ("/fork @<msg> [name]", "fork right after an earlier message"),
     ("/msg <tab> <text>", "send a message to another tab's agent"),
     ("/cwd <folder>", "change this tab's working folder"),
     ("/allow <pattern>", "auto-approve matching tool calls, e.g. bash:cargo *"),
@@ -243,6 +246,44 @@ fn parse_btw(arg: &str) -> BtwArg<'_> {
     } else {
         BtwArg::Ask(arg)
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ForkArg<'a> {
+    Pick,
+    Run { upto: Option<usize>, name: Option<&'a str> },
+    Err(&'static str),
+}
+
+fn parse_fork(arg: &str) -> ForkArg<'_> {
+    const USAGE: &str = "usage: /fork [name]  ·  /fork @<msg> [name]";
+    let parts: Vec<&str> = arg.split_whitespace().collect();
+    match parts.as_slice() {
+        [] => ForkArg::Pick,
+        [first, rest @ ..] if first.starts_with('@') => {
+            if rest.len() > 1 { return ForkArg::Err(USAGE); }
+            let name = rest.first().copied();
+            if name.is_some_and(|n| n.starts_with('-')) { return ForkArg::Err(USAGE); }
+            let upto = match &first[1..] {
+                "end" | "now" => None,
+                s => match s.parse::<usize>() {
+                    Ok(n) => Some(n),
+                    Err(_) => return ForkArg::Err(USAGE),
+                },
+            };
+            ForkArg::Run { upto, name }
+        }
+        [name] if !name.starts_with('-') => ForkArg::Run { upto: None, name: Some(name) },
+        _ => ForkArg::Err(USAGE),
+    }
+}
+
+fn next_fork_name(base: &str, existing: &[String]) -> String {
+    let first = format!("{base}-fork");
+    if !existing.contains(&first) {
+        return first;
+    }
+    (2..).map(|i| format!("{base}-fork{i}")).find(|n| !existing.contains(n)).unwrap()
 }
 
 fn first_line(s: &str) -> &str {
@@ -1136,6 +1177,55 @@ impl App {
         self.picker = Some(Picker { title: "side chat on…", cmd: "/btw".into(), all, filter: String::new(), sel: 0, cur: String::new() });
     }
 
+    fn open_fork_picker(&mut self) {
+        let a = self.active.clone();
+        let Some(m) = self.hub.get(&a) else { return };
+        let msgs = lock(&m.msgs).clone();
+        let ckpt_turns = lock(&m.turn).ckpt.turns();
+        let mut all: Vec<(String, String, String)> = vec![
+            ("@end".to_string(), "now (end of chat)".to_string(), String::new()),
+        ];
+        // count user messages before each index so we know which checkpoint turns happened after it
+        let mut users_before = vec![0usize; msgs.len()];
+        let mut seen_users = 0usize;
+        for (i, x) in msgs.iter().enumerate() {
+            users_before[i] = seen_users;
+            if context::role(x) == "user" {
+                seen_users += 1;
+            }
+        }
+        let mut count = 0usize;
+        for i in (1..msgs.len()).rev() {
+            let x = &msgs[i];
+            let r = context::role(x);
+            if !matches!(r, "user" | "assistant") { continue; }
+            let raw = context::content(x);
+            let text = x.get("btw").and_then(|b| b["title"].as_str()).unwrap_or(raw);
+            if text.trim().is_empty() { continue; }
+            let who = if r == "user" { "you" } else { "reply" };
+            let after = users_before[i];
+            let mut changed: Vec<&str> = vec![];
+            for (t, _, files) in &ckpt_turns {
+                if *t >= after {
+                    for f in files {
+                        if !changed.contains(&f.as_str()) { changed.push(f.as_str()); }
+                    }
+                }
+            }
+            let suffix = if changed.is_empty() {
+                String::new()
+            } else {
+                format!(" · {} file{} changed after", changed.len(), if changed.len() == 1 { "" } else { "s" })
+            };
+            let max = if suffix.is_empty() { 62 } else { 38 };
+            let label = format!("{who}: {}{suffix}", clip(first_line(text), max));
+            all.push((format!("@{i}"), label, "earlier messages".to_string()));
+            count += 1;
+            if count >= 40 { break; }
+        }
+        self.picker = Some(Picker { title: "fork session at…", cmd: "/fork".into(), all, filter: String::new(), sel: 0, cur: String::new() });
+    }
+
     fn open_side(&mut self, anchor_text: String, initial: Option<&str>) {
         let a = self.active.clone();
         let Some(m) = self.hub.get(&a) else { return };
@@ -1779,6 +1869,44 @@ impl App {
                     Err(e) => self.err(&a, e),
                 }
             }
+            "/fork" => match parse_fork(arg) {
+                ForkArg::Pick => self.open_fork_picker(),
+                ForkArg::Err(e) => self.err(&a, e),
+                ForkArg::Run { upto, name } => {
+                    let target = match name {
+                        Some(n) => n.to_string(),
+                        None => next_fork_name(&a, &self.hub.names()),
+                    };
+                    let changed_after: Vec<String> = match upto {
+                        Some(i) => {
+                            let after = {
+                                let msgs = lock(&m.msgs);
+                                (i < msgs.len()).then(|| msgs[..i].iter().filter(|x| context::role(x) == "user").count())
+                            };
+                            after.map(|t| lock(&m.turn).ckpt.files_since(t)).unwrap_or_default()
+                        }
+                        None => vec![],
+                    };
+                    match self.hub.fork(&a, &target, upto) {
+                        Ok(forked) => {
+                            self.load_view(&target);
+                            self.set_active(&target);
+                            let cwd = forked.cwd();
+                            let mut msg = format!("forked from {a} into {target} (shares {})", cwd.display());
+                            if !changed_after.is_empty() {
+                                let names: Vec<String> = changed_after.iter().map(|p| {
+                                    let path = std::path::Path::new(p);
+                                    path.strip_prefix(&cwd).or_else(|_| path.strip_prefix(&forked.root))
+                                        .unwrap_or(path).display().to_string()
+                                }).collect();
+                                msg += &format!("\nnote: files changed on disk after this point: {}; use /undo in {target} (or {a}) if you want them back", names.join(", "));
+                            }
+                            self.note(&target, msg);
+                        }
+                        Err(e) => self.err(&a, e),
+                    }
+                }
+            },
             "/worktree" => {
                 if let Some(w) = crate::worktree::info(&m.cwd()) {
                     return self.note(&a, format!("{a} already works in {} on {}", w.path.display(), w.branch()));
@@ -4193,6 +4321,75 @@ mod btw_tests {
         app.set_active("main");
         app.key(KeyEvent::new(KeyCode::Char('o'), Mods::CONTROL));
         assert!(matches!(&app.views["main"].items[2], Item::Side { open: true, .. }));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod fork_tests {
+    use super::*;
+
+    #[test]
+    fn parse_fork_and_default_names() {
+        assert_eq!(parse_fork(""), ForkArg::Pick);
+        assert_eq!(parse_fork("alt"), ForkArg::Run { upto: None, name: Some("alt") });
+        assert_eq!(parse_fork("@end"), ForkArg::Run { upto: None, name: None });
+        assert_eq!(parse_fork("@4"), ForkArg::Run { upto: Some(4), name: None });
+        assert_eq!(parse_fork("@4 alt"), ForkArg::Run { upto: Some(4), name: Some("alt") });
+        assert!(matches!(parse_fork("@bad"), ForkArg::Err(_)));
+        assert!(matches!(parse_fork("--worktree"), ForkArg::Err(_)));
+        assert!(matches!(parse_fork("a b"), ForkArg::Err(_)));
+
+        let existing = vec!["main".into()];
+        assert_eq!(next_fork_name("main", &existing), "main-fork");
+        let existing = vec!["main".into(), "main-fork".into()];
+        assert_eq!(next_fork_name("main", &existing), "main-fork2");
+        let existing = vec!["main".into(), "main-fork".into(), "main-fork2".into()];
+        assert_eq!(next_fork_name("main", &existing), "main-fork3");
+    }
+
+    #[test]
+    fn fork_picker_uses_msg_indices_and_command_notes_later_edits() {
+        let _env = crate::hub::tests::ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("qh-ui-fork-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::env::set_var("QH_STATE_DIR", root.join("state"));
+        let hub = Hub::new(crate::config::load_defaults(), Some(format!("ui-fork-{}", std::process::id())), Box::new(|_, _| {}), true);
+        let m = hub.add("main", None, "", "", None, false, Some(root.clone())).unwrap();
+        let f = root.join("later.txt");
+        std::fs::write(&f, "v0").unwrap();
+        m.push(json!({"role": "user", "content": "first question"}));          // 1
+        m.push(json!({"role": "assistant", "content": "first answer"}));       // 2
+        m.push(json!({"role": "user", "content": "edit later.txt"}));          // 3
+        lock(&m.turn).ckpt.snapshot("write_file", &json!({"path": f.to_string_lossy()}), &root, 1, "edit later.txt");
+        std::fs::write(&f, "v1").unwrap();
+        m.push(json!({"role": "assistant", "content": "", "tool_calls": []})); // 4 (no text, skipped in picker)
+        m.push(json!({"role": "tool", "content": "ok"}));                      // 5 (skipped)
+        m.push(json!({"role": "assistant", "content": "edited later.txt"}));   // 6
+
+        let mut app = App::blank(hub);
+        app.load_view("main");
+        app.set_active("main");
+        app.command("/fork");
+        let p = app.picker.take().expect("fork picker should open");
+        assert_eq!(p.cmd, "/fork");
+        assert_eq!(p.all[0].0, "@end");
+        assert_eq!(p.all[0].1, "now (end of chat)");
+        // values are indices into m.msgs, newest first: 6, 3, 2, 1
+        let vals: Vec<&str> = p.all.iter().skip(1).map(|(v, _, _)| v.as_str()).collect();
+        assert_eq!(vals, vec!["@6", "@3", "@2", "@1"]);
+        assert!(!p.all[1].1.contains("changed after")); // @6: after turn 1
+        assert!(p.all[3].1.contains("1 file changed after")); // @2: before turn 1's edit
+
+        // fork at @2: switches active tab to main-fork and notes later.txt
+        app.command("/fork @2");
+        assert_eq!(app.active, "main-fork");
+        let notes: Vec<&str> = app.views["main-fork"].items.iter().filter_map(|it| match it {
+            Item::Note(s) => Some(s.as_str()),
+            _ => None,
+        }).collect();
+        assert!(notes.iter().any(|n| n.contains("later.txt") && n.contains("/undo")), "{notes:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

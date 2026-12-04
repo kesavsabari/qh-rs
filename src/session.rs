@@ -182,11 +182,268 @@ pub fn for_project(cwd: &Path, n: usize) -> Vec<Value> {
     out
 }
 
+#[derive(Debug, PartialEq, Eq, Clone)]
+enum Term {
+    Phrase(String), // lowercased literal substring
+    Word(String),   // stemmed token
+}
+
+/// Lightweight English suffix stemmer (no external crates); only strips when stem length >= 3.
+fn stem(w: &str) -> String {
+    let mut s = w.to_lowercase();
+    let drop_double = |s: &mut String| {
+        let b = s.as_bytes();
+        if s.chars().count() > 3 && b.len() >= 2 && b[b.len() - 1] == b[b.len() - 2]
+            && matches!(b[b.len() - 1], b'b' | b'd' | b'g' | b'm' | b'n' | b'p' | b'r' | b't') {
+            s.pop();
+        }
+    };
+    if let Some(r) = s.strip_suffix("ies").filter(|r| r.chars().count() >= 2) {
+        s = format!("{r}y");
+    } else if let Some(r) = s.strip_suffix("es").filter(|r| r.chars().count() >= 3 && !r.ends_with('e')) {
+        s = r.into();
+    } else if let Some(r) = s.strip_suffix('s').filter(|r| r.chars().count() >= 3 && !r.ends_with(['s', 'u', 'i'])) {
+        s = r.into();
+    }
+    if let Some(r) = s.strip_suffix("ied").filter(|r| r.chars().count() >= 2) {
+        s = format!("{r}y");
+    } else if let Some(r) = s.strip_suffix("ing").or_else(|| s.strip_suffix("ed")).filter(|r| r.chars().count() >= 3) {
+        s = r.into();
+        drop_double(&mut s);
+    } else if let Some(r) = ["tion", "ment", "ly"].into_iter().find_map(|x| s.strip_suffix(x)).filter(|r| r.chars().count() >= 3) {
+        s = r.into();
+    } else if let Some(r) = s.strip_suffix("est").or_else(|| s.strip_suffix("er")).filter(|r| r.chars().count() >= 3) {
+        s = r.into();
+        drop_double(&mut s);
+    }
+    if let Some(r) = s.strip_suffix('e').filter(|r| r.chars().count() >= 3 && !r.ends_with('e')) {
+        s = r.into();
+    }
+    s
+}
+
+fn tokens(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(stem).collect()
+}
+
+/// Split on uppercase `OR` or `|`, parsing `"quoted phrases"` and whitespace-separated AND terms.
+fn parse_query(q: &str) -> Vec<Vec<Term>> {
+    let mut branches: Vec<Vec<Term>> = vec![vec![]];
+    let mut chars = q.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+        } else if c == '|' {
+            chars.next();
+            if !branches.last().unwrap().is_empty() { branches.push(vec![]); }
+        } else if c == '"' {
+            chars.next();
+            let mut phrase = String::new();
+            for ch in chars.by_ref() {
+                if ch == '"' { break; }
+                phrase.push(ch);
+            }
+            let p = phrase.trim().to_lowercase();
+            if !p.is_empty() {
+                let b = branches.last_mut().unwrap();
+                let t = Term::Phrase(p);
+                if !b.contains(&t) { b.push(t); }
+            }
+        } else {
+            let mut word = String::new();
+            while let Some(&ch) = chars.peek() {
+                if ch.is_whitespace() || ch == '|' || ch == '"' { break; }
+                word.push(ch);
+                chars.next();
+            }
+            if word == "OR" {
+                if !branches.last().unwrap().is_empty() { branches.push(vec![]); }
+            } else {
+                let b = branches.last_mut().unwrap();
+                for tok in tokens(&word) {
+                    let t = Term::Word(tok);
+                    if !b.contains(&t) { b.push(t); }
+                }
+            }
+        }
+    }
+    branches.retain(|b| !b.is_empty());
+    branches
+}
+
+fn term_count(term: &Term, lower: &str, toks: &[String]) -> usize {
+    match term {
+        Term::Word(w) => toks.iter().filter(|t| *t == w).count(),
+        Term::Phrase(p) => lower.matches(p.as_str()).count(),
+    }
+}
+
+/// Earliest character offset of any matching term in `raw`, for snippet centering.
+fn first_hit_char(raw: &str, lower: &str, terms: &[Term], ids: &[usize]) -> usize {
+    let mut best: Option<usize> = None;
+    for &ti in ids {
+        let pos = match &terms[ti] {
+            Term::Phrase(p) => lower.find(p.as_str()).map(|bi| lower[..bi].chars().count()),
+            Term::Word(w) => {
+                let mut tok_start: Option<usize> = None;
+                let mut tok_str = String::new();
+                let mut found = None;
+                for (ci, ch) in raw.chars().enumerate() {
+                    if ch.is_alphanumeric() {
+                        if tok_start.is_none() { tok_start = Some(ci); }
+                        tok_str.push(ch);
+                    } else if let Some(st) = tok_start.take() {
+                        if stem(&tok_str) == *w { found = Some(st); break; }
+                        tok_str.clear();
+                    }
+                }
+                if found.is_none() {
+                    if let Some(st) = tok_start {
+                        if stem(&tok_str) == *w { found = Some(st); }
+                    }
+                }
+                found
+            }
+        };
+        if let Some(p) = pos {
+            best = Some(best.map_or(p, |b| b.min(p)));
+        }
+    }
+    best.unwrap_or(0)
+}
+
+struct DocMsg<'a> {
+    role: &'a str,
+    raw: String,
+    lower: String,
+    toks: Vec<String>,
+    first_user: bool,
+}
+
+fn search_sessions(all: &[(PathBuf, Vec<Value>)], q: &str) -> String {
+    let branches = parse_query(q);
+    if branches.is_empty() {
+        return format!("no matches for {q:?}");
+    }
+    let mut terms: Vec<Term> = vec![];
+    let mut branch_ids: Vec<Vec<usize>> = Vec::with_capacity(branches.len());
+    for b in branches {
+        let mut ids = Vec::with_capacity(b.len());
+        for t in b {
+            let ti = match terms.iter().position(|x| x == &t) {
+                Some(i) => i,
+                None => { terms.push(t); terms.len() - 1 }
+            };
+            ids.push(ti);
+        }
+        branch_ids.push(ids);
+    }
+    let mut df = vec![0usize; terms.len()];
+    let docs: Vec<(usize, &Path, Option<String>, String, Vec<String>, Vec<DocMsg<'_>>, Vec<usize>)> =
+        all.iter().enumerate().map(|(idx, (p, msgs))| {
+            let title = title_of(p);
+            let title_lower = title.as_deref().unwrap_or("").to_lowercase();
+            let title_toks = tokens(title.as_deref().unwrap_or(""));
+            let mut seen_user = false;
+            let mut dmsgs = vec![];
+            for m in msgs {
+                let role = m["role"].as_str().unwrap_or("");
+                if !matches!(role, "user" | "assistant") { continue; }
+                let raw = text(m);
+                if raw.trim().is_empty() { continue; }
+                let first_user = role == "user" && !seen_user;
+                if role == "user" { seen_user = true; }
+                let lower = raw.to_lowercase();
+                let toks = tokens(&raw);
+                dmsgs.push(DocMsg { role, raw, lower, toks, first_user });
+            }
+            let mut tf = vec![0usize; terms.len()];
+            for (ti, t) in terms.iter().enumerate() {
+                let c = term_count(t, &title_lower, &title_toks)
+                    + dmsgs.iter().map(|m| term_count(t, &m.lower, &m.toks)).sum::<usize>();
+                tf[ti] = c;
+                if c > 0 { df[ti] += 1; }
+            }
+            (idx, p.as_path(), title, title_lower, title_toks, dmsgs, tf)
+        }).collect();
+
+    let n_docs = all.len().max(1) as f64;
+    let idf: Vec<f64> = df.iter().map(|&d| (1.0 + n_docs / d.max(1) as f64).ln()).collect();
+
+    let mut scored: Vec<(f64, String)> = vec![];
+    for (idx, p, title, title_lower, title_toks, dmsgs, tf) in &docs {
+        let matching: Vec<&Vec<usize>> = branch_ids.iter()
+            .filter(|b| b.iter().all(|&ti| tf[ti] > 0))
+            .collect();
+        if matching.is_empty() { continue; }
+        let mut matched: Vec<usize> = vec![];
+        for b in &matching {
+            for &ti in *b {
+                if !matched.contains(&ti) { matched.push(ti); }
+            }
+        }
+        let mut score: f64 = matched.iter().map(|&ti| idf[ti] * (1.0 + (tf[ti] as f64).ln())).sum();
+        let same_msg = matching.iter().any(|b| {
+            b.iter().all(|&ti| term_count(&terms[ti], title_lower, title_toks) > 0)
+                || dmsgs.iter().any(|m| b.iter().all(|&ti| term_count(&terms[ti], &m.lower, &m.toks) > 0))
+        });
+        if same_msg { score += 2.0; }
+        let hits_head = matched.iter().any(|&ti| {
+            term_count(&terms[ti], title_lower, title_toks) > 0
+                || dmsgs.iter().any(|m| m.first_user && term_count(&terms[ti], &m.lower, &m.toks) > 0)
+        });
+        if hits_head { score += 1.5; }
+        // tiny recency tie-breaker (`all` is newest first)
+        score += 0.001 * (all.len() - *idx) as f64 / n_docs;
+
+        let mut best_msg: Option<(&DocMsg<'_>, usize, f64)> = None;
+        for m in dmsgs {
+            let mut distinct = 0usize;
+            let mut mscore = 0.0f64;
+            for &ti in &matched {
+                let c = term_count(&terms[ti], &m.lower, &m.toks);
+                if c > 0 {
+                    distinct += 1;
+                    mscore += idf[ti] * (1.0 + (c as f64).ln());
+                }
+            }
+            if distinct == 0 { continue; }
+            let better = match best_msg {
+                None => true,
+                Some((_, bd, bs)) => distinct > bd || (distinct == bd && mscore > bs),
+            };
+            if better { best_msg = Some((m, distinct, mscore)); }
+        }
+        let line = match (best_msg, title) {
+            (Some((m, _, _)), Some(t)) => {
+                let at = first_hit_char(&m.raw, &m.lower, &terms, &matched);
+                let snip: String = m.raw.chars().skip(at.saturating_sub(80)).collect();
+                format!("{} [{t}] {}: {}", id(*p), m.role, cut(&snip, 240))
+            }
+            (Some((m, _, _)), None) => {
+                let at = first_hit_char(&m.raw, &m.lower, &terms, &matched);
+                let snip: String = m.raw.chars().skip(at.saturating_sub(80)).collect();
+                format!("{} {}: {}", id(*p), m.role, cut(&snip, 240))
+            }
+            (None, Some(t)) => format!("{} title: {}", id(*p), cut(t, 240)),
+            (None, None) => continue,
+        };
+        scored.push((score, line));
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.truncate(15);
+    if scored.is_empty() {
+        format!("no matches for {q:?}")
+    } else {
+        scored.into_iter().map(|(_, s)| s).collect::<Vec<_>>().join("\n")
+    }
+}
+
 /// The past_sessions tool: list (no args), search (`query`) or read (`id`) this folder's sessions.
 pub fn past(dir: &Path, cwd: &Path, a: &Value, current: &Path) -> String {
     let mut all = project(dir, cwd);
     all.retain(|(p, _)| p != current);
-    let (q, want) = (a["query"].as_str().unwrap_or("").trim().to_lowercase(), a["id"].as_str().unwrap_or("").trim());
+    let (q, want) = (a["query"].as_str().unwrap_or("").trim(), a["id"].as_str().unwrap_or("").trim());
     if !want.is_empty() {
         let Some((_, msgs)) = all.iter().find(|(p, _)| id(p) == want) else { return format!("error: no session {want} in this folder") };
         let (mut out, mut steps) = (String::new(), 0);
@@ -203,19 +460,7 @@ pub fn past(dir: &Path, cwd: &Path, a: &Value, current: &Path) -> String {
         return if out.is_empty() { "empty session".into() } else { out };
     }
     if !q.is_empty() {
-        let mut hits = vec![];
-        's: for (p, msgs) in &all {
-            for m in msgs.iter().filter(|m| matches!(m["role"].as_str(), Some("user" | "assistant"))) {
-                let t = text(m);
-                let Some(i) = t.to_lowercase().find(&q) else { continue };
-                // lowercasing can shift byte offsets: count chars instead
-                let at = t.to_lowercase()[..i].chars().count();
-                let snip: String = t.chars().skip(at.saturating_sub(80)).collect();
-                hits.push(format!("{} {}: {}", id(p), m["role"].as_str().unwrap_or(""), cut(&snip, 240)));
-                if hits.len() >= 20 { break 's }
-            }
-        }
-        return if hits.is_empty() { format!("no matches for {q:?}") } else { hits.join("\n") };
+        return search_sessions(&all, q);
     }
     let rows: Vec<String> = all.iter().take(20).map(|(p, msgs)| {
         let first = msgs.iter().find(|m| m["role"] == "user").map(text).unwrap_or_default();
@@ -274,6 +519,76 @@ mod tests {
         let me = d.join("20261011-100000.jsonl");
         let mine = past(&d, cwd, &json!({}), &me);
         assert!(!mine.contains("20261011-100000") && mine.contains("20261010-100000"), "{mine}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stem_and_query_parsing() {
+        assert_eq!(stem("caching"), stem("cached"));
+        assert_eq!(stem("caching"), stem("caches"));
+        assert_eq!(stem("caching"), stem("cache"));
+        assert_eq!(stem("running"), "run");
+        assert_eq!(stem("stopped"), "stop");
+        assert_eq!(stem("class"), "class");
+        assert_eq!(stem("queries"), "query");
+        assert_eq!(tokens("token_refresh"), vec!["token", "refresh"]);
+
+        assert_eq!(parse_query("foo bar"), vec![vec![Term::Word("foo".into()), Term::Word("bar".into())]]);
+        assert_eq!(parse_query("foo OR bar"), vec![vec![Term::Word("foo".into())], vec![Term::Word("bar".into())]]);
+        assert_eq!(parse_query("foo | bar"), vec![vec![Term::Word("foo".into())], vec![Term::Word("bar".into())]]);
+        assert_eq!(parse_query("\"token refresh\" bug"),
+            vec![vec![Term::Phrase("token refresh".into()), Term::Word("bug".into())]]);
+    }
+
+    #[test]
+    fn past_search_supports_and_or_phrases_stemming_titles_and_ranking() {
+        let d = std::env::temp_dir().join(format!("qh-past-rank-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let sys = json!({"role": "system", "content": "You are a terse coding agent working in /proj.\nUse tools."});
+        let cwd = Path::new("/proj");
+
+        // s1 (oldest): multi-term in same message + stemmed caching + phrase
+        let p1 = d.join("20261001-100000.jsonl");
+        save(&p1, &[sys.clone(),
+            json!({"role": "user", "content": "start task"}),
+            json!({"role": "assistant", "content": "Added redis caching with token refresh."})]);
+        // s2 (middle): terms split across turns (user has cached, assistant has redis)
+        let p2 = d.join("20261002-100000.jsonl");
+        save(&p2, &[sys.clone(),
+            json!({"role": "user", "content": "start another task"}),
+            json!({"role": "assistant", "content": "The response was cached locally."}),
+            json!({"role": "user", "content": "now hook up redis"}),
+            json!({"role": "assistant", "content": "Connected token then later refresh."})]);
+        // s3 (newest): title match + running/run stemming + snake_case
+        let p3 = d.join("20261003-100000.jsonl");
+        save(&p3, &[sys.clone(),
+            json!({"role": "user", "content": "worker stopped while running token_refresh"})]);
+        set_title(&p3, "OAuth migration");
+
+        // multi-term AND across turns and within one message: s1 (same msg) outranks newer s2 (split turns)
+        let r = past(&d, cwd, &json!({"query": "caches redis"}), Path::new(""));
+        let lines: Vec<&str> = r.lines().collect();
+        assert_eq!(lines.len(), 2, "{r}");
+        assert!(lines[0].starts_with("20261001-100000"), "same-msg hit should rank first: {r}");
+        assert!(lines[1].starts_with("20261002-100000"), "{r}");
+
+        // OR matches either branch
+        let r = past(&d, cwd, &json!({"query": "redis OR oauth"}), Path::new(""));
+        assert!(r.contains("20261001-100000") && r.contains("20261002-100000") && r.contains("20261003-100000"), "{r}");
+
+        // quoted phrase requires adjacency: matches s1 ("token refresh"), not s2 ("token then later refresh")
+        let r = past(&d, cwd, &json!({"query": "\"token refresh\""}), Path::new(""));
+        assert!(r.contains("20261001-100000") && !r.contains("20261002-100000"), "{r}");
+
+        // stemming ("run" matches "running", "stop" matches "stopped") + snake_case + title shown
+        let r = past(&d, cwd, &json!({"query": "run stop token"}), Path::new(""));
+        assert!(r.contains("20261003-100000") && r.contains("[OAuth migration]"), "{r}");
+
+        // title-only query matches via .title file
+        let r = past(&d, cwd, &json!({"query": "oauth"}), Path::new(""));
+        assert!(r.contains("20261003-100000") && r.contains("OAuth migration"), "{r}");
+
         let _ = std::fs::remove_dir_all(&d);
     }
 }

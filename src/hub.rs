@@ -59,6 +59,7 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[derive(Clone)]
 pub struct Settings {
     pub think: bool,
     pub effort: String, // with think on: "" = the model's default, else low | medium | high
@@ -421,6 +422,73 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
             thinking: AtomicBool::new(false),
             chars: AtomicUsize::new(0),
             named: AtomicBool::new(false),
+        });
+        m.touched(&lock(&m.msgs));
+        lock(&self.members).push(m.clone());
+        self.save();
+        self.emit(name, Event::Added);
+        Ok(m)
+    }
+
+    /// Fork `src` into a new tab `name` sharing its folder, optionally cut right after `msgs[upto_msg]`.
+    pub fn fork(&self, src: &str, name: &str, upto_msg: Option<usize>) -> Result<Arc<Member>, String> {
+        if name.is_empty() || name.contains(char::is_whitespace) {
+            return Err("session names are one word".into());
+        }
+        if self.get(name).is_some() {
+            return Err(format!("session {name} already exists"));
+        }
+        let from = self.get(src).ok_or_else(|| format!("no session {src}"))?;
+        let (mut msgs, after_turn) = {
+            let all = lock(&from.msgs);
+            match upto_msg {
+                Some(i) if i >= all.len() => return Err(format!("no message @{i} in {src}")),
+                Some(i) => {
+                    let after = all[..i].iter().filter(|x| role(x) == "user").count();
+                    (all[..=i].to_vec(), Some(after))
+                }
+                None => (all.clone(), None),
+            }
+        };
+        engine::repair(&mut msgs);
+        let cwd = from.cwd();
+        let root = from.root.clone();
+        let set = lock(&from.set).clone();
+        let purpose = lock(&from.purpose).clone();
+        let named = from.named.load(Relaxed);
+        let prompt_role = if named { String::new() } else { purpose.clone() };
+        let sys = json!({"role": "system", "content": self.system_msg(name, &set.profile, &prompt_role, &cwd)});
+        if msgs.first().is_some_and(|m| role(m) == "system") {
+            msgs[0] = sys;
+        } else {
+            msgs.insert(0, sys);
+        }
+        let path = session::new_path();
+        session::save(&path, &msgs);
+        let ckpt_path = ckpt_dir(&path);
+        let ckpt = {
+            let t = lock(&from.turn);
+            match after_turn {
+                None => t.ckpt.clone_until(usize::MAX, &ckpt_path),
+                Some(0) => Checkpoints::new(ckpt_path),
+                Some(n) => t.ckpt.clone_until(n - 1, &ckpt_path),
+            }
+        };
+        let m = Arc::new(Member {
+            name: name.into(), purpose: Mutex::new(purpose), spawner: String::new(),
+            session: Mutex::new(path),
+            root,
+            proxy: std::sync::OnceLock::new(),
+            cwd: Mutex::new(cwd),
+            msgs: Mutex::new(msgs),
+            set: Mutex::new(set),
+            turn: Mutex::new(turn_with(ckpt)),
+            status: Mutex::new("idle"),
+            ctl: Mutex::new(Ctl::default()),
+            cancel: Arc::new(AtomicBool::new(false)),
+            thinking: AtomicBool::new(false),
+            chars: AtomicUsize::new(0),
+            named: AtomicBool::new(named),
         });
         m.touched(&lock(&m.msgs));
         lock(&self.members).push(m.clone());
@@ -1175,10 +1243,17 @@ impl Fifo {
     }
 }
 
+fn ckpt_dir(path: &Path) -> PathBuf {
+    path.parent().unwrap_or(Path::new(".")).join("checkpoints")
+        .join(path.file_stem().unwrap_or_default())
+}
+
+fn turn_with(ckpt: Checkpoints) -> Turn {
+    Turn { usage: Default::default(), plan_pct: None, browsing: false, tokens: 0, done: false, chars_at: 0, streamed: 0, ratio: 3.5, tps: 0.0, changed: BTreeSet::new(), ckpt }
+}
+
 fn new_turn(path: &Path) -> Turn {
-    let dir = path.parent().unwrap_or(Path::new(".")).join("checkpoints")
-        .join(path.file_stem().unwrap_or_default());
-    Turn { usage: Default::default(), plan_pct: None, browsing: false, tokens: 0, done: false, chars_at: 0, streamed: 0, ratio: 3.5, tps: 0.0, changed: BTreeSet::new(), ckpt: Checkpoints::new(dir) }
+    turn_with(Checkpoints::new(ckpt_dir(path)))
 }
 
 fn squash(s: &str, n: usize) -> String {
@@ -1640,6 +1715,80 @@ marker exists: {}; output: {out}", marker.exists());
         assert!(lock(&m.ctl).pending.is_empty());
         assert!(lock(&m.ctl).inbox.is_empty());
         assert_eq!(session::load(&lock(&m.session)).last().unwrap(), &msg3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fork_creates_independent_tab_inherits_settings_and_repairs_mid_tool_cut() {
+        let _env = lock(&ENV);
+        let root = std::env::temp_dir().join(format!("qh-hub-fork-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::env::set_var("QH_STATE_DIR", root.join("state"));
+        let added = Arc::new(Mutex::new(Vec::<String>::new()));
+        let added_cb = added.clone();
+        let hub = Hub::new(crate::config::load_defaults(), Some("fork-test".into()), Box::new(move |n, e| {
+            if matches!(e, Event::Added) { lock(&added_cb).push(n.to_string()); }
+        }), false);
+        let main = hub.add("main", Some("all"), "", "", None, true, Some(root.clone())).unwrap();
+        {
+            let mut s = lock(&main.set);
+            s.provider = "openai".into();
+            s.model = "gpt-5".into();
+            s.effort = "high".into();
+            s.allow.push("bash:cargo *".into());
+        }
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        std::fs::write(&a, "a0").unwrap();
+        std::fs::write(&b, "b0").unwrap();
+        main.push(json!({"role": "user", "content": "edit a"}));
+        lock(&main.turn).ckpt.snapshot("write_file", &json!({"path": a.to_string_lossy()}), &root, 0, "edit a");
+        std::fs::write(&a, "a1").unwrap();
+        main.push(json!({"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "write_file", "arguments": {}}}]}));
+        main.push(json!({"role": "tool", "tool_name": "write_file", "content": "ok"}));
+        main.push(json!({"role": "assistant", "content": "done a"}));
+        main.push(json!({"role": "user", "content": "edit b"}));
+        lock(&main.turn).ckpt.snapshot("write_file", &json!({"path": b.to_string_lossy()}), &root, 1, "edit b");
+        std::fs::write(&b, "b1").unwrap();
+        main.push(json!({"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "write_file", "arguments": {}}}]}));
+        main.push(json!({"role": "tool", "tool_name": "write_file", "content": "ok"}));
+        main.push(json!({"role": "assistant", "content": "done b"}));
+        session::save(&lock(&main.session), &lock(&main.msgs));
+        let main_len = lock(&main.msgs).len();
+        let main_path = lock(&main.session).clone();
+
+        // cut right after turn 0's assistant reply (index 4): keeps turn 0 checkpoint, omits turn 1
+        let f1 = hub.fork("main", "alt", Some(4)).unwrap();
+        let f1_path = lock(&f1.session).clone();
+        assert_ne!(f1_path, main_path);
+        assert_eq!(lock(&f1.msgs).len(), 5);
+        assert_eq!(session::load(&f1_path).len(), 5);
+        assert!(lock(&f1.msgs)[0]["content"].as_str().unwrap().contains("session 'alt'"));
+        {
+            let s = lock(&f1.set);
+            assert_eq!((s.provider.as_str(), s.model.as_str(), s.profile.as_str(), s.think, s.effort.as_str()),
+                       ("openai", "gpt-5", "all", true, "high"));
+            assert!(s.allow.contains(&"bash:cargo *".to_string()));
+        }
+        assert_eq!(lock(&f1.turn).ckpt.turns().iter().map(|t| t.0).collect::<Vec<_>>(), vec![0]);
+
+        // cut mid-tool on index 2 (assistant with tool_calls, before tool result): repaired
+        let f2 = hub.fork("main", "mid", Some(2)).unwrap();
+        let f2_msgs = lock(&f2.msgs);
+        assert_eq!(f2_msgs.len(), 4);
+        assert_eq!(role(&f2_msgs[3]), "tool");
+        assert_eq!(f2_msgs[3]["tool_name"], "write_file");
+        drop(f2_msgs);
+
+        // mutating fork does not affect original msgs or transcript
+        f1.push(json!({"role": "user", "content": "diverge"}));
+        assert_eq!(lock(&main.msgs).len(), main_len);
+        assert_eq!(session::load(&main_path).len(), main_len);
+        assert_eq!(lock(&main.turn).ckpt.turns().iter().map(|t| t.0).collect::<Vec<_>>(), vec![0, 1]);
+        assert!(lock(&added).contains(&"alt".to_string()));
+        assert!(hub.fork("main", "alt", None).is_err());
+        assert!(hub.fork("main", "bad", Some(99)).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

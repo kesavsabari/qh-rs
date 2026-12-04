@@ -55,14 +55,14 @@ const HELP: &str = "/new <name> [profile]  new session (Ctrl+N: instant, auto-na
 /review-request        ask the owners of the code you changed (git blame, CODEOWNERS) to have their agents review it
 /memory [open|edit|forget <name>]  what qh remembers about you and this project (memory = false turns it off)
 /tier                  how the context window was sized to your GPU
+/context [64k|auto]    set this model's context limit, to find its sweet spot
 /mode [ask|auto-edit|auto|plan] (Shift+Tab)  /role [text]  /think  /tokens  /compact  /clear  /profile [name]
 /docs (guide in your browser)  /update (newest qh)  /undo  /diff  /ask-other [model] [question]  /allow [pattern]  /sandbox  /tasks [stop <id>]  /sessions  /commands (your own /name prompts)  /mcp (servers)
 Shift+←/→ (or Alt+←/→, Alt+1..9) switch tabs · Shift+↑/↓ or PgUp/PgDn scroll · Option+←/→ a word · Ctrl+O open last tool · Ctrl+R replies only · Ctrl+L log · Esc interrupt · Ctrl+Q quit";
 
-use crate::tools::DANGER;
 
 /// What the `/` autocomplete offers; custom commands are added from .qh/commands.
-const COMMANDS: [(&str, &str); 46] = [
+const COMMANDS: [(&str, &str); 47] = [
     ("/memory", "what qh remembers: list, open, edit, forget"),
     ("/model", "pick this tab's model"), ("/provider", "connect providers: sign in, keys"),
     ("/new", "new session tab"), ("/worktree", "this tab in its own git worktree"),
@@ -71,7 +71,7 @@ const COMMANDS: [(&str, &str); 46] = [
     ("/compact", "shrink the conversation"), ("/clear", "start this tab fresh"), ("/undo", "undo the agent's file changes"),
     ("/ask-other", "second opinion on the diff or plan from another model"),
     ("/diff", "show the agent's file changes"), ("/cwd", "this tab's working folder"), ("/think", "thinking on/off, or an effort level"),
-    ("/tokens", "context use, tokens and cost"), ("/tier", "this tab's context window"), ("/profile", "tool set: coding, general, browser, all"),
+    ("/tokens", "context use, tokens and cost"), ("/tier", "this tab's context window"), ("/context", "set this model's context limit: /context 64k, /context auto"), ("/profile", "tool set: coding, general, browser, all"),
     ("/role", "give this tab a role"), ("/map", "map of sessions and messages"), ("/layout", "tabs or grid"),
     ("/msg", "message another tab"), ("/sessions", "saved sessions"), ("/allow", "auto-approve rules; /allow localhost:3000 lets the browser open it"), ("/sandbox", "what commands and tools may touch"),
     ("/tasks", "background tasks; /tasks stop <id>"),
@@ -89,6 +89,8 @@ const COMMANDS: [(&str, &str); 46] = [
 /// What each command can take, shown under it in the autocomplete. `<…>` marks something you
 /// type; picking such an entry fills the box instead of running it.
 const SUBCOMMANDS: &[(&str, &str)] = &[
+    ("/context <size>", "limit this model's context, e.g. 32k, 128k, 200000"),
+    ("/context auto", "back to the model's own window"),
     ("/think on", "the model thinks, at its default effort"),
     ("/think off", "no thinking: fastest"),
     ("/think low", "think briefly"),
@@ -613,7 +615,7 @@ pub fn suggest_rule(tool: &str, a: &Value, rules: &[String]) -> String {
     }
     if tool == "bash" {
         let cmd = a["cmd"].as_str().unwrap_or("");
-        if DANGER.is_match(cmd) {
+        if tools::dangerous(cmd) {
             return String::new();
         }
         // One rule per part of the chain that isn't already covered, joined with ", ".
@@ -1696,6 +1698,39 @@ impl App {
                 }
             }
             "/map" => self.map = Some(crate::map::Map::default()),
+            "/context" | "/ctx" => {
+                let (provider, model) = { let s = lock(&m.set); (s.provider.clone(), s.model.clone()) };
+                let shown = crate::providers::display(&provider, &model);
+                let limit = match arg {
+                    "" => {
+                        let (c, at) = self.hub.ctx_for(&m, true);
+                        let how = if crate::hub::ctx_limit(&provider, &model).is_some() { "set with /context" } else { "automatic" };
+                        return self.note(&a, format!("{shown}: {}k context ({how}), compacts at {}k\n/context <size> to change it (e.g. 64k), /context auto to undo", c / 1024, at / 1024));
+                    }
+                    "auto" | "reset" | "off" => None,
+                    _ => match crate::hub::parse_ctx(arg) {
+                        Some(n) => Some(n),
+                        None => return self.err(&a, "usage: /context <size> (e.g. 32k, 128k, 200000; at least 2k) or /context auto"),
+                    },
+                };
+                if let Err(e) = crate::hub::set_ctx_limit(&provider, &model, limit) {
+                    return self.err(&a, format!("couldn't save the limit: {e}"));
+                }
+                let (c, at) = self.hub.ctx_for(&m, true);
+                let mut msg = match limit {
+                    Some(_) => format!("{shown}: context limited to {}k (compacts at {}k), for every tab on this model; /context auto undoes it", c / 1024, at / 1024),
+                    None => format!("{shown}: back to automatic, {}k context", c / 1024),
+                };
+                if let (Some(n), Some(k)) = (limit, crate::providers::info(&provider, &model).and_then(|i| i.ctx)) {
+                    if n > k {
+                        msg += &format!("\nheads up: the model says its window is {}k, so requests past that will fail", k / 1024);
+                    }
+                }
+                if limit.is_some() && crate::providers::is_local(&provider, &model) {
+                    msg += "\na local model loads this window into the GPU: bigger needs more VRAM";
+                }
+                self.note(&a, msg);
+            }
             "/tier" => {
                 let (provider, model) = { let s = lock(&m.set); (s.provider.clone(), s.model.clone()) };
                 let shown = crate::providers::display(&provider, &model);
@@ -3292,7 +3327,7 @@ fn draw_confirm(f: &mut Frame, c: &Confirm, queued: usize) {
     let (summary, detail, danger): (String, Vec<Line>, bool) = match c.tool.as_str() {
         "bash" => {
             let cmd = s("cmd");
-            let d = DANGER.is_match(&cmd);
+            let d = tools::dangerous(&cmd);
             (format!("in {}", c.cwd.display()),
              cmd.lines().map(|l| Line::styled(l.to_string(), Style::new().fg(theme::ink()))).collect(), d)
         }

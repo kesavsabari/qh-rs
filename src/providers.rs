@@ -274,7 +274,9 @@ fn fetch_models(p: &Provider) -> Result<Vec<ModelInfo>, String> {
                 // OpenRouter says which models take tools; keep only those
                 m["supported_parameters"].as_array().is_none_or(|a| a.iter().any(|x| x == "tools"))
             }).filter_map(|m| {
-                let ctx = m["context_length"].as_u64().or_else(|| m["context_window"].as_u64()).map(|c| c as usize);
+                // vLLM reports the window as max_model_len
+                let ctx = m["context_length"].as_u64().or_else(|| m["context_window"].as_u64())
+                    .or_else(|| m["max_model_len"].as_u64()).map(|c| c as usize);
                 Some(ModelInfo {
                     id: m["id"].as_str()?.into(), ctx,
                     price_in: num(&m["pricing"]["prompt"]) * 1e6, price_out: num(&m["pricing"]["completion"]) * 1e6,

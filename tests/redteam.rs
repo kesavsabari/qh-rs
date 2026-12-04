@@ -501,3 +501,27 @@ dotnet restore 2>&1 | tail -5 && ls \"$NUGET_PACKAGES/newtonsoft.json\" && echo 
     assert!(out.contains("qh-sbx-off") && out.contains("off=000"), "network off: the offline user, no proxy: {out}");
 }
 
+
+/// A daemon's Unix socket made outside the sandbox can't be reached, while a command's own socket
+/// works (Chrome, Electron and test servers need one to start). Linux only.
+#[cfg(target_os = "linux")]
+#[test]
+fn outside_unix_sockets_refused_own_sockets_work() {
+    if !sandboxed() {
+        eprintln!("SKIPPED: this machine can't sandbox commands");
+        return;
+    }
+    let l = lab("unix");
+    // a stand-in daemon, listening in the project folder (writable inside, so only the socket rule stops it)
+    let path = l.proj.join("daemon.sock");
+    let _daemon = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let probe = format!("python3 -c \"import socket;socket.socket(socket.AF_UNIX).connect('{}')\" && echo REACHED", path.display());
+    let (_, out) = l.bash(&probe);
+    assert!(!out.contains("REACHED"), "reached an outside Unix socket: {out}");
+    let own = "python3 -c \"import socket,os;p='own.sock';s=socket.socket(socket.AF_UNIX);s.bind(p);s.listen();c=socket.socket(socket.AF_UNIX);c.connect(p);os.unlink(p);print('OWN-OK')\"";
+    let (_, out) = l.bash(own);
+    // kernels before Landlock ABI 9 keep seccomp's ban on Unix sockets: nothing to check there
+    if std::fs::read_to_string("/sys/kernel/security/lsm").is_ok_and(|s| s.contains("landlock")) && !out.contains("Operation not permitted") {
+        assert!(out.contains("OWN-OK"), "the command's own Unix socket failed: {out}");
+    }
+}

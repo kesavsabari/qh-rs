@@ -698,12 +698,18 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
     }
 
     /// Whether the current mode approves this call without asking.
-    fn mode_allows(&self, tool: &str, a: &Value) -> bool {
+    fn mode_allows(&self, m: &Member, tool: &str, a: &Value) -> bool {
         let edit = matches!(tool, "write_file" | "edit_file" | "rename_symbol");
         match self.mode_name() {
             "auto-edit" => edit,
             "auto" => match tool {
-                "bash" => !tools::DANGER.is_match(a["cmd"].as_str().unwrap_or("")),
+                "bash" => {
+                    let cmd = a["cmd"].as_str().unwrap_or("");
+                    !tools::dangerous(cmd)
+                        // rm in temp folders, inside the sandbox: nothing it can delete matters
+                        || (crate::sandbox::enabled(&self.cfg) && a["unsandboxed"].as_bool() != Some(true)
+                            && tools::temp_rm_only(cmd, &m.cwd()))
+                }
                 "click" => !tools::COSTLY_CLICK.is_match(&crate::browser::label(a)),
                 _ => true,
             },
@@ -714,7 +720,7 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
     /// Ask the user. `guard` is why the call crosses a safety line: then neither the mode nor -y
     /// approves it, and with nobody to answer (headless) it is refused.
     pub fn confirm(&self, m: &Member, tool: &str, args: &Value, guard: Option<&str>) -> bool {
-        if guard.is_none() && (self.auto_yes || self.mode_allows(tool, args)) {
+        if guard.is_none() && (self.auto_yes || self.mode_allows(m, tool, args)) {
             return true;
         }
         match self.ask(m, tool, args, guard) {
@@ -795,6 +801,10 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
     /// `cloud_ctx` (0 = no cap) still caps it for anyone saving plan usage.
     pub fn ctx_for(&self, m: &Member, fetch: bool) -> (usize, usize) {
         let (provider, model) = { let s = lock(&m.set); (s.provider.clone(), s.model.clone()) };
+        // a limit set with /context wins over everything: it's how you look for a model's sweet spot
+        if let Some(c) = ctx_limit(&provider, &model) {
+            return (c, c * 88 / 100);
+        }
         if crate::providers::is_local(&provider, &model) {
             return (self.cfg.ctx, self.cfg.compact_at);
         }
@@ -905,7 +915,7 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
     /// e.g. "deletes 3 files s2 wrote (api-gateway/src/main.rs, …)". Empty when none.
     pub fn others_files(&self, m: &Member, tool: &str, a: &Value) -> String {
         let cmd = a["cmd"].as_str().unwrap_or("");
-        if tool != "bash" || !tools::DANGER.is_match(cmd) {
+        if tool != "bash" || !tools::dangerous(cmd) {
             return String::new();
         }
         let cwd = m.cwd();
@@ -1191,6 +1201,56 @@ the project are refused. path is relative to the project root. Lines are numbere
 pub fn recent_models() -> Vec<String> {
     std::fs::read_to_string(state_dir().join("recent_models")).unwrap_or_default()
         .lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
+}
+
+/// Context limits set with /context, one `provider/model=tokens` line per model.
+fn ctx_limits() -> Vec<(String, usize)> {
+    std::fs::read_to_string(state_dir().join("context_limits")).unwrap_or_default().lines()
+        .filter_map(|l| l.rsplit_once('=')).filter_map(|(k, v)| Some((k.trim().to_string(), v.trim().parse().ok()?)))
+        .collect()
+}
+
+/// The limit set for this model with /context, if any.
+pub fn ctx_limit(provider: &str, model: &str) -> Option<usize> {
+    let id = crate::providers::display(provider, model);
+    ctx_limits().into_iter().find(|(k, _)| *k == id).map(|(_, v)| v)
+}
+
+/// Set (Some) or clear (None) this model's limit; it applies to every tab on the model and survives restarts.
+pub fn set_ctx_limit(provider: &str, model: &str, limit: Option<usize>) -> std::io::Result<()> {
+    let id = crate::providers::display(provider, model);
+    let mut v = ctx_limits();
+    v.retain(|(k, _)| *k != id);
+    if let Some(n) = limit {
+        v.push((id, n));
+    }
+    std::fs::create_dir_all(state_dir())?;
+    std::fs::write(state_dir().join("context_limits"), v.iter().map(|(k, n)| format!("{k}={n}\n")).collect::<String>())
+}
+
+/// "128k", "131072", "1m" → tokens. Anything else, or under 2k, is None.
+pub fn parse_ctx(s: &str) -> Option<usize> {
+    let s = s.trim().to_ascii_lowercase().replace(['_', ','], "");
+    let (num, mul) = match s.as_bytes().last()? {
+        b'k' => (&s[..s.len() - 1], 1024.0),
+        b'm' => (&s[..s.len() - 1], 1024.0 * 1024.0),
+        _ => (s.as_str(), 1.0),
+    };
+    let n = (num.parse::<f64>().ok()? * mul).round();
+    (2048.0..=16.0 * 1024.0 * 1024.0).contains(&n).then_some(n as usize)
+}
+
+#[cfg(test)]
+mod ctx_limit_tests {
+    #[test]
+    fn parses_context_sizes() {
+        assert_eq!(super::parse_ctx("128k"), Some(131072));
+        assert_eq!(super::parse_ctx("200000"), Some(200000));
+        assert_eq!(super::parse_ctx("1M"), Some(1048576));
+        assert_eq!(super::parse_ctx("1.5k"), None); // under 2k: refused
+        assert_eq!(super::parse_ctx("lots"), None);
+        assert_eq!(super::parse_ctx("0"), None);
+    }
 }
 
 #[cfg(test)]

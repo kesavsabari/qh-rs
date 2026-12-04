@@ -4,6 +4,7 @@
 //!    allowlist proxy over a Unix socket; protected paths are bind-mounted read-only;
 //! 2. runs the command under Landlock (writes only in the policy's folders, secrets unreadable) and
 //!    a seccomp filter: no new Unix sockets, which reach daemons that run things unsandboxed
+//!    (unless Landlock ABI 9+ refuses connecting to every socket made outside the sandbox, see below)
 //!    (systemd, tmux, docker); no io_uring, which would bypass the filter.
 //!
 //! A tab's commands share one network namespace, held open by a small `qh __sandbox --holder`
@@ -30,6 +31,10 @@ const FS_READ_DIR: u64 = 1 << 3;
 const FS_REFER: u64 = 1 << 13; // ABI 2
 const FS_TRUNCATE: u64 = 1 << 14; // ABI 3
 const FS_IOCTL_DEV: u64 = 1 << 15; // ABI 5
+/// connect/sendto a pathname Unix socket made outside the sandbox (ABI 9). Handled, never granted:
+/// docker.sock, D-Bus, systemd, ssh-agent, tmux, Wayland all refuse, while sockets the command
+/// makes itself (Chrome's, a test server's) work, so Unix sockets no longer need seccomp's ban.
+const FS_RESOLVE_UNIX: u64 = 1 << 16;
 const NET_CONNECT_TCP: u64 = 1 << 1; // ABI 4
 const SCOPE_ABSTRACT_UNIX: u64 = 1; // ABI 6
 const SCOPE_SIGNAL: u64 = 1 << 1;
@@ -426,7 +431,9 @@ impl Ruleset {
     fn new(abi: i32, connect_port: Option<Option<u16>>) -> std::io::Result<Ruleset> {
         let (all, file) = fs_rights(abi);
         let net = if abi >= 4 && connect_port.is_some() { NET_CONNECT_TCP } else { 0 };
-        let attr = RulesetAttr { fs: all, net, scoped: if abi >= 6 { SCOPE_ABSTRACT_UNIX | SCOPE_SIGNAL } else { 0 } };
+        // `all` is what folders get granted; FS_RESOLVE_UNIX is only handled, so nothing grants it
+        let handled = all | if unix_guard(abi) { FS_RESOLVE_UNIX } else { 0 };
+        let attr = RulesetAttr { fs: handled, net, scoped: if abi >= 6 { SCOPE_ABSTRACT_UNIX | SCOPE_SIGNAL } else { 0 } };
         let size = if abi >= 6 { 24 } else if abi >= 4 { 16 } else { 8 };
         let fd = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &attr, size as usize, 0u32) };
         if fd < 0 {
@@ -479,9 +486,16 @@ impl Ruleset {
     }
 }
 
-/// seccomp: refuse new Unix sockets and io_uring always, and UDP/raw sockets when `udp` is false.
+/// Landlock can refuse outside Unix sockets (pathname ones by FS_RESOLVE_UNIX, abstract ones by
+/// SCOPE_ABSTRACT_UNIX), so seccomp may let the command make its own.
+fn unix_guard(abi: i32) -> bool {
+    abi >= 9 && std::env::var("QH_SANDBOX_NO_UNIX").as_deref() != Ok("1")
+}
+
+/// seccomp: refuse io_uring always, new Unix sockets unless `unix` (Landlock guards them then), and
+/// UDP/raw sockets when `udp` is false.
 /// Another architecture's syscalls (32-bit binaries) are refused outright: their numbers differ.
-fn seccomp_filter(udp: bool) -> Vec<libc::sock_filter> {
+fn seccomp_filter(udp: bool, unix: bool) -> Vec<libc::sock_filter> {
     #[cfg(target_arch = "x86_64")]
     const ARCH: u32 = 0xC000_003E;
     #[cfg(target_arch = "aarch64")]
@@ -498,7 +512,7 @@ fn seccomp_filter(udp: bool) -> Vec<libc::sock_filter> {
         p.push((jge, 0x4000_0000, Deny, Next)); // x32: the same numbers with bit 30 set
     }
     p.extend([(jeq, libc::SYS_io_uring_setup as u32, Deny, Next), (jeq, libc::SYS_socket as u32, Next, Allow),
-              (ld, 16, Next, Next), (jeq, libc::AF_UNIX as u32, Deny, Next)]);
+              (ld, 16, Next, Next), (jeq, libc::AF_UNIX as u32, if unix { Allow } else { Deny }, Next)]);
     if !udp {
         p.extend([(jeq, libc::AF_INET as u32, Skip, Next), (jeq, libc::AF_INET6 as u32, Next, Allow),
                   (ld, 24, Next, Next), (and, 0xf, Next, Next), (jeq, libc::SOCK_STREAM as u32, Allow, Deny)]);
@@ -586,7 +600,7 @@ pub fn helper_main(args: &[String]) -> i32 {
         rs.carve(w, rs.all, &p.deny_read);
     }
     let _ = rs.add(Path::new("/dev"), read | FS_WRITE_FILE | FS_TRUNCATE);
-    let filter = seccomp_filter(ns || p.net == Net::Open);
+    let filter = seccomp_filter(ns || p.net == Net::Open, unix_guard(abi));
     let fd = rs.fd.as_raw_fd();
     let mut cmd = Command::new(prog);
     cmd.args(&args[dash + 2..]);
@@ -732,13 +746,19 @@ fn holder_main(spec: &str) -> i32 {
 /// For /sandbox: what's enforced on this machine.
 pub fn describe() -> String {
     let c = caps();
-    match (c.abi, c.userns) {
+    let unix = if unix_guard(c.abi) {
+        "\nUnix sockets: a command may make its own (Chrome, Electron, test servers); ones made outside (D-Bus, docker, ssh-agent, Wayland) refuse"
+    } else {
+        "\nUnix sockets: refused (Landlock before ABI 9 can't tell a command's own from a daemon's), so Chrome and Electron need unsandboxed"
+    };
+    let s: String = match (c.abi, c.userns) {
         (0, _) => "not enforced: this kernel has no Landlock (needs Linux 5.13+ with landlock in the lsm= list)".into(),
         (a, true) => format!("Landlock ABI {a} + own network and mount namespaces + seccomp; a tab's commands share one network \
 namespace, so they reach servers the tab started in the background, and nothing else on localhost"),
         (a, false) if a >= 4 => format!("Landlock ABI {a} + seccomp; no unprivileged namespaces, so the network is held to the proxy's port and protected paths are restored after each command"),
         (a, false) => format!("Landlock ABI {a} + seccomp; no unprivileged namespaces and Landlock before ABI 4, so TCP isn't confined (only UDP is blocked)"),
-    }
+    };
+    if c.abi == 0 { s } else { s + unix }
 }
 
 #[cfg(test)]
@@ -769,8 +789,8 @@ mod tests {
 
     #[test]
     fn seccomp_jumps_stay_in_the_program() {
-        for udp in [true, false] {
-            let f = seccomp_filter(udp);
+        for (udp, unix) in [(true, true), (true, false), (false, true), (false, false)] {
+            let f = seccomp_filter(udp, unix);
             for (i, ins) in f.iter().enumerate() {
                 if ins.code as u32 & libc::BPF_JMP != 0 && ins.code as u32 & 0x07 == libc::BPF_JMP {
                     assert!(i + 1 + (ins.jt.max(ins.jf) as usize) < f.len(), "jump out of range at {i}");

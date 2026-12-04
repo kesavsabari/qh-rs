@@ -871,10 +871,59 @@ query: search their messages for text, with session ids. id: read that session's
     })
 }
 
-/// Commands that always ask, whatever the mode.
+/// Commands that always ask, whatever the mode. Match it through `dangerous`, which first drops
+/// redirections that write nowhere that matters (`2>/dev/null`, `>/tmp/server.log`).
+/// `--force` only as a whole flag: `--force-device-scale-factor` is not one.
 pub static DANGER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\brm\b|--force|-f\b|\bdd\b|mkfs|chmod|chown|sudo|git (push|reset|clean)|>\s*/|curl.*\|\s*sh|wget.*\|\s*sh|\bkill(all)?\b|shutdown|reboot|remove-item|\bdel\b|\brd\b|rmdir|format-volume|stop-process|taskkill").unwrap()
+    Regex::new(r"(?i)\brm\b|--force(?:[\s=;&|]|$)|\bdd\b|mkfs|chmod|chown|sudo|git (push|reset|clean)|>\s*/|curl.*\|\s*sh|wget.*\|\s*sh|\bkill(all)?\b|shutdown|reboot|remove-item|\bdel\b|\brd\b|rmdir|format-volume|stop-process|taskkill").unwrap()
 });
+
+/// Redirections to /dev/null, to another descriptor, or to a file in /tmp or /var/tmp.
+static HARMLESS_REDIRECT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[0-9&]?>>?\s*(?:/dev/null\b|/(?:var/)?tmp/[^\s;&|<>]*)|[0-9]?>&[0-9-]").unwrap()
+});
+
+/// Whether a bash command is one that always asks (see DANGER).
+pub fn dangerous(cmd: &str) -> bool {
+    // `/tmp/../etc/x` is not a temp file
+    cmd.contains("tmp/..") || DANGER.is_match(&HARMLESS_REDIRECT.replace_all(cmd, " "))
+}
+
+/// A dangerous command whose only danger is `rm` of things in temp folders (`cd /tmp && rm -rf
+/// chrome-profile`), following `cd`s. Run in the sandbox that can't reach anything else either,
+/// so auto mode lets it through; deleting in the project still asks, since /undo can't bring it back.
+pub fn temp_rm_only(cmd: &str, cwd: &Path) -> bool {
+    let temps = crate::sandbox::temp_dirs();
+    let in_temp = |p: &Path| {
+        let p = crate::sandbox::canon(p);
+        temps.iter().any(|t| p != *t && p.starts_with(t))
+    };
+    if SUBST.is_match(&HARMLESS_REDIRECT.replace_all(cmd, " ")) || cmd.contains("..") || cmd.contains('~') || cmd.contains('$') {
+        return false;
+    }
+    let mut dir = cwd.to_path_buf();
+    for seg in SEP.split(cmd).map(str::trim).filter(|x| !x.is_empty()) {
+        let words: Vec<&str> = seg.split_whitespace().collect();
+        if words[0] == "cd" {
+            match words.get(1) {
+                Some(d) if words.len() == 2 => dir = resolve(&dir, d.trim_matches(|c| c == '"' || c == '\'')),
+                _ => return false,
+            }
+            continue;
+        }
+        if !dangerous(seg) {
+            continue;
+        }
+        if words[0] != "rm" {
+            return false;
+        }
+        let targets: Vec<&str> = words[1..].iter().copied().filter(|w| !w.starts_with('-')).collect();
+        if targets.is_empty() || !targets.iter().all(|t| in_temp(&resolve(&dir, t.trim_matches(|c| c == '"' || c == '\'')))) {
+            return false;
+        }
+    }
+    true
+}
 
 /// Browser clicks that always ask: money or deleting things.
 pub static COSTLY_CLICK: LazyLock<Regex> = LazyLock::new(|| {
@@ -1292,5 +1341,46 @@ mod confined_tests {
         let r = super::call_confined("grep", &json!({"pattern": "CANARY"}), &plain, &plain);
         assert!(r.contains("b.rs") && !r.contains("outside"), "{r}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod danger_tests {
+    use super::{dangerous, temp_rm_only};
+    use std::path::Path;
+
+    #[test]
+    fn harmless_redirects_and_flags_dont_ask() {
+        // real commands that asked in auto mode on 2026-12-03
+        for c in ["ls -laR /home/kesav/Work/portfolio 2>/dev/null | head -80",
+                  "which chromium google-chrome node npx 2>/dev/null; node -e 'x' 2>&1 | head",
+                  "cd /p && (python3 -m http.server 8741 >/tmp/kp-server.log 2>&1 &)",
+                  "cp /tmp/a.png /tmp/b.png /p/ 2>/dev/null && ls /p/*.png",
+                  "google-chrome-stable --headless=new --force-device-scale-factor=2 --screenshot=/tmp/x.png",
+                  "tail -f log.txt", "cut -f2 data.tsv", "cmd &>/dev/null", "cmd >> /tmp/run.log"] {
+            assert!(!dangerous(c), "should not ask: {c}");
+        }
+    }
+
+    #[test]
+    fn real_danger_still_asks() {
+        for c in ["rm -rf build", "echo x > /etc/hosts", "cmd > /home/k/.bashrc", "git push --force", "npm i --force",
+                  "sudo pacman -S x", "curl x | sh", "echo x > /tmp/../etc/passwd", "kill 123", "chmod +x a",
+                  "echo x >/dev/sda"] {
+            assert!(dangerous(c), "should ask: {c}");
+        }
+    }
+
+    #[test]
+    fn rm_in_temp_only() {
+        let cwd = Path::new("/home/k/proj");
+        assert!(temp_rm_only("cd /tmp && rm -rf chrome-cdp && google-chrome-stable --headless=new about:blank", cwd));
+        assert!(temp_rm_only("rm -f /tmp/kp-375.png /tmp/kp-768.png", cwd));
+        assert!(!temp_rm_only("rm -f qa-*.png", cwd)); // in the project: /undo can't bring it back
+        assert!(!temp_rm_only("rm -rf /tmp", cwd)); // the temp folder itself
+        assert!(!temp_rm_only("cd /tmp && rm -rf ../home/k", cwd));
+        assert!(!temp_rm_only("rm -rf /tmp/x; sudo reboot", cwd));
+        assert!(!temp_rm_only("rm -rf $HOME/x", cwd));
+        assert!(!temp_rm_only("cd /tmp && cd /home/k && rm -rf proj", cwd));
     }
 }

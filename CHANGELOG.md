@@ -2,7 +2,7 @@
 
 Each version starts with a one-line summary; the website shows it once the version is no longer recent.
 
-## 0.2.12 — unreleased
+## 0.2.12 — 2026-12-04
 
 Team roles like IAM: a lead decides who may do what, signed and checked on every machine, and your own machine can only be narrowed, never widened. Plus clickable links, suggested next steps and a live panel for workers.
 

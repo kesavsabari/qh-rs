@@ -121,6 +121,21 @@ pub fn folder_signed_by(sign_pub: &str, sig: &str, repo: &str, login: &str, msg:
     key.verify(&folder_bytes(repo, login, msg, files), &b64url_decode(sig.trim())).is_ok()
 }
 
+/// Sign any bytes under a purpose string, so a signature made for one purpose can't be
+/// replayed as another (a policy version is never a valid folder signature and back).
+pub fn sign_bytes(mine: &StaticSecret, purpose: &str, bytes: &[u8]) -> String {
+    let mut m = format!("qh sign {purpose}\n").into_bytes();
+    m.extend_from_slice(bytes);
+    b64url(signer(mine).sign(&m).as_ref())
+}
+
+pub fn signed_by(sign_pub: &str, sig: &str, purpose: &str, bytes: &[u8]) -> bool {
+    let mut m = format!("qh sign {purpose}\n").into_bytes();
+    m.extend_from_slice(bytes);
+    let key = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, b64url_decode(sign_pub.trim()));
+    key.verify(&m, &b64url_decode(sig.trim())).is_ok()
+}
+
 pub fn new_team_key() -> Key {
     random()
 }

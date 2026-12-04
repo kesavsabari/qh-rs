@@ -383,6 +383,8 @@ struct App {
     clocks: HashMap<String, Clock>,
     /// per session: what you sent while it worked, pinned under the turn until that turn ends
     queued: HashMap<String, Vec<String>>,
+    /// a guess at your next message per tab (shown greyed, Tab takes it), with the message count it was made at
+    suggested: Arc<std::sync::Mutex<HashMap<String, (usize, String)>>>,
     outside: Option<Vec<String>>, // a terminal step with the UI suspended: ["create", friends…] or ["join", repo]
     // the two spaces Ctrl+Space flips between: the last personal project and the last team one
     last_personal: std::path::PathBuf,
@@ -949,7 +951,7 @@ impl App {
     fn blank(hub: Arc<Hub>) -> App {
         App {
             project: std::path::PathBuf::new(),
-            hub, tx: None, views: HashMap::new(), side: None, next_side_id: 0, side_rect: Rect::default(), sel: None, screen: None, clocks: HashMap::new(), queued: HashMap::new(),
+            hub, tx: None, views: HashMap::new(), side: None, next_side_id: 0, side_rect: Rect::default(), sel: None, screen: None, clocks: HashMap::new(), queued: HashMap::new(), suggested: Arc::default(),
             active: String::new(), grid: false, recent: vec![],
             log: VecDeque::new(), show_log: false, replies: false, input: vec![], cur: 0, chips: vec![], hist: vec![], hist_i: 0,
             confirms: VecDeque::new(), picker: None, secret: None, map: None,
@@ -1172,6 +1174,7 @@ impl App {
             Event::Done { .. } => {
                 self.view(&name).streaming = false;
                 self.flush_queued(&name);
+                self.make_suggestion(&name);
             }
             Event::Confirm { tool, args, reply, cwd, warn, guard } => {
                 let rules = self.hub.get(&name).map(|m| lock(&m.set).allow.clone()).unwrap_or_default();
@@ -1700,6 +1703,13 @@ impl App {
             KeyCode::Char(' ' | ']' | '5') if ctrl => self.flip_space(),
             KeyCode::Char('p') if ctrl => self.command("/project"),
             KeyCode::Char('k') if ctrl => self.picker = Some(palette()),
+            // Tab on an empty input takes the greyed suggestion
+            KeyCode::Tab if self.input.is_empty() => {
+                if let Some(t) = self.suggestion() {
+                    self.input = t.chars().collect();
+                    self.cur = self.input.len();
+                }
+            }
             KeyCode::BackTab => {
                 let m = self.hub.cycle_mode();
                 let a = self.active.clone();
@@ -3237,10 +3247,12 @@ $ARGUMENTS is replaced by what you type after the command".into()
         let line = if !chips.is_empty() {
             Line::from(vec![Span::styled(prompt, Style::new().fg(pc)), Span::styled(chips, Style::new().fg(if side_focused { theme::dim() } else { theme::orange() })), Span::styled(shown_text, text_st)])
         } else if self.input.is_empty() {
-            Line::from(vec![Span::styled(prompt, Style::new().fg(pc)), Span::styled(match &self.secret {
-                Some(p) => format!("API key for {p} (hidden, Esc cancels)"),
-                None => "message, /help, @file to attach".into(),
-            }, Style::new().fg(theme::dim()))])
+            let tip = self.suggestion().filter(|_| self.secret.is_none());
+            Line::from(vec![Span::styled(prompt, Style::new().fg(pc)), Span::styled(match (&self.secret, &tip) {
+                (Some(p), _) => format!("API key for {p} (hidden, Esc cancels)"),
+                (None, Some(t)) => format!("{t}   (Tab)"),
+                (None, None) => "message, /help, @file to attach".into(),
+            }, Style::new().fg(theme::dim()).add_modifier(if tip.is_some() { Modifier::ITALIC } else { Modifier::empty() }))])
         } else {
             Line::from(vec![Span::styled(prompt, Style::new().fg(pc)), Span::styled(shown_text, text_st)])
         };
@@ -3827,6 +3839,44 @@ then it's `git push -u origin {branch}` and `gh pr create --fill`.");
     }
 
     /// The turn ended: what you queued goes into the chat as your message(s), and its clock starts.
+    /// After a turn you started ends, guess your next message in the background.
+    fn make_suggestion(&mut self, name: &str) {
+        lock(&self.suggested).remove(name);
+        if !self.hub.cfg.suggestions || self.side.is_some() {
+            return;
+        }
+        let Some(m) = self.hub.get(name) else { return };
+        if lock(&m.ctl).running {
+            return;
+        }
+        let msgs = lock(&m.msgs).clone();
+        let n = msgs.len();
+        let Some(last) = msgs.last() else { return };
+        if context::role(last) != "assistant" || context::content(last).trim().is_empty() {
+            return;
+        }
+        // your own last message, not one qh added ([harness] reminders, helper results)
+        let Some(asked) = msgs.iter().rev().find(|x| context::role(x) == "user" && !context::content(x).starts_with('[')).map(|x| typed(context::content(x)).to_string()) else { return };
+        let reply = context::content(last).to_string();
+        let (hub, out, name) = (self.hub.clone(), self.suggested.clone(), name.to_string());
+        std::thread::spawn(move || {
+            if let Some(t) = crate::engine::suggest(&hub, &m, &asked, &reply) {
+                lock(&out).insert(name, (n, t));
+                hub.changed();
+            }
+        });
+    }
+
+    /// The active tab's suggestion, while it still fits: the tab is idle and nothing was said since.
+    fn suggestion(&self) -> Option<String> {
+        let m = self.hub.get(&self.active)?;
+        if m.status() != "idle" {
+            return None;
+        }
+        let n = lock(&m.msgs).len();
+        lock(&self.suggested).get(&self.active).filter(|(at, _)| *at == n).map(|(_, t)| t.clone())
+    }
+
     fn flush_queued(&mut self, name: &str) {
         let Some(q) = self.queued.remove(name) else { return };
         for line in q {

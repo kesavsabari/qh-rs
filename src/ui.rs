@@ -44,6 +44,7 @@ const HELP: &str = "/new <name> [profile]  new session (Ctrl+N: instant, auto-na
 /model [search]        pick this tab's model (local, Ollama cloud, any provider); /model default <m> for new tabs
 /provider              connect providers: sign in, add/test/remove keys
 /cwd [path]            this session's working folder
+/add-dir [path]        grant this tab read/write access to another folder (/add-dir remove <path>)
 /image <path> (Ctrl+V)  attach an image to your next message; Backspace on an empty line removes it
 /map (Ctrl+B)          live map of sessions, messages and shared folders
 /team (Ctrl+T)         start or join a team; in a team, the team room: map, chat, requests, tasks, PRs
@@ -65,7 +66,7 @@ Ctrl+Y  side chat (again: switch focus) · Ctrl+F  keep side chat in main";
 
 
 /// What the `/` autocomplete offers; custom commands are added from .qh/commands.
-const COMMANDS: [(&str, &str); 48] = [
+const COMMANDS: [(&str, &str); 49] = [
     ("/memory", "what qh remembers: list, open, edit, forget"),
     ("/btw", "side chat on a message; it isn't added to the main chat"),
     ("/model", "pick this tab's model"), ("/provider", "connect providers: sign in, keys"),
@@ -74,7 +75,7 @@ const COMMANDS: [(&str, &str); 48] = [
     ("/close", "close this tab"), ("/mode", "ask · auto-edit · auto · plan"),
     ("/compact", "shrink the conversation"), ("/clear", "start this tab fresh"), ("/undo", "undo the agent's file changes"),
     ("/ask-other", "second opinion on the diff or plan from another model"),
-    ("/diff", "show the agent's file changes"), ("/cwd", "this tab's working folder"), ("/think", "thinking on/off, or an effort level"),
+    ("/diff", "show the agent's file changes"), ("/cwd", "this tab's working folder"), ("/add-dir", "grant this tab read/write access to another folder"), ("/think", "thinking on/off, or an effort level"),
     ("/tokens", "context use, tokens and cost"), ("/tier", "this tab's context window"), ("/context", "set this model's context limit: /context 64k, /context auto"), ("/profile", "tool set: coding, general, browser, all"),
     ("/role", "give this tab a role"), ("/map", "map of sessions and messages"), ("/layout", "tabs or grid"),
     ("/msg", "message another tab"), ("/sessions", "saved sessions"), ("/allow", "auto-approve rules; /allow localhost:3000 lets the browser open it"), ("/sandbox", "what commands and tools may touch"),
@@ -134,6 +135,8 @@ const SUBCOMMANDS: &[(&str, &str)] = &[
     ("/new <name> [profile]", "open a new session tab"),
     ("/msg <tab> <text>", "send a message to another tab's agent"),
     ("/cwd <folder>", "change this tab's working folder"),
+    ("/add-dir <folder>", "grant this tab read/write access to another folder"),
+    ("/add-dir remove <folder>", "revoke an added writable folder"),
     ("/allow <pattern>", "auto-approve matching tool calls, e.g. bash:cargo *"),
     ("/role <text>", "tell this tab what it's for"),
     ("/btw <question>", "side chat on a message; it isn't added to the main chat"),
@@ -1716,7 +1719,7 @@ impl App {
         }
         let p = crate::tools::resolve(cwd, arg.trim_matches(|c| c == '\'' || c == '"'));
         if !sure {
-            if let Some(why) = crate::sandbox::guard("read_file", &serde_json::json!({"path": p.display().to_string()}), cwd, cwd, &self.hub.cfg) {
+            if let Some(why) = crate::sandbox::guard("read_file", &serde_json::json!({"path": p.display().to_string()}), cwd, cwd, &[], &self.hub.cfg) {
                 // "no" first: a stray Enter must never send a key to a provider
                 let all = vec![("--no".to_string(), "no, don't attach it".to_string()),
                                (format!("--yes {}", p.display()), format!("yes, send it to the model ({why})"))];
@@ -2176,6 +2179,36 @@ impl App {
                 }
                 let msg = format!("{} works in {}", a, m.cwd().display());
                 self.note(&a, msg);
+            }
+            "/add-dir" => {
+                if arg.is_empty() {
+                    let dirs = m.extra_dirs();
+                    let msg = if dirs.is_empty() {
+                        format!("no extra folders on {a} (project root: {}); /add-dir <path> adds one", m.root.display())
+                    } else {
+                        let list: Vec<String> = dirs.iter().map(|d| format!("  {}", d.display())).collect();
+                        format!("extra writable folders on {a}:\n{}", list.join("\n"))
+                    };
+                    return self.note(&a, msg);
+                }
+                let (sub, rest) = arg.split_once(char::is_whitespace).map(|(x, y)| (x, y.trim())).unwrap_or((arg, ""));
+                if sub == "remove" {
+                    let p = rest.trim_matches(|c| c == '\'' || c == '"');
+                    if p.is_empty() {
+                        return self.err(&a, "usage: /add-dir remove <path>");
+                    }
+                    match self.hub.remove_dir(&m, std::path::Path::new(p)) {
+                        Ok(d) => self.note(&a, format!("removed writable folder: {}", d.display())),
+                        Err(e) => self.err(&a, e),
+                    }
+                } else {
+                    let p = arg.trim_matches(|c| c == '\'' || c == '"');
+                    match self.hub.add_dir(&m, std::path::Path::new(p)) {
+                        Ok(d) if d == m.root => self.note(&a, format!("{} is already this tab's project folder", d.display())),
+                        Ok(d) => self.note(&a, format!("added writable folder: {} (/sandbox shows the full policy)", d.display())),
+                        Err(e) => self.err(&a, e),
+                    }
+                }
             }
             "/undo" => {
                 let r = lock(&m.turn).ckpt.undo();

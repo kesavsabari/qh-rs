@@ -468,6 +468,40 @@ fn fix_slash(cwd: &Path, cmd: &str) -> String {
     re.replace_all(cmd, format!("${{1}}{}", regex::escape(&full).replace('$', "$$")).as_str()).to_string()
 }
 
+/// Unquoted, unescaped background `&` (ignoring `&&`, `2>&1`, `<&`, `&>`, `|&`).
+fn has_shell_bg(cmd: &str) -> bool {
+    let b = cmd.as_bytes();
+    let (mut i, mut sq, mut dq) = (0, false, false);
+    while i < b.len() {
+        match b[i] {
+            b'\\' if !sq => { i += 2; continue; }
+            b'\'' if !dq => sq = !sq,
+            b'"' if !sq => dq = !dq,
+            b'#' if !sq && !dq && (i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'\n' | b'\r' | b';' | b'(' | b'|' | b'&')) => {
+                while i < b.len() && b[i] != b'\n' { i += 1; }
+                continue;
+            }
+            b'&' if !sq && !dq => {
+                let prev = if i > 0 { b[i - 1] } else { 0 };
+                let next = b.get(i + 1).copied().unwrap_or(0);
+                if next == b'&' {
+                    i += 2;
+                    continue;
+                }
+                if matches!(prev, b'>' | b'<' | b'|') || next == b'>'
+                    || !b[..i].iter().any(|c| !c.is_ascii_whitespace()) {
+                    i += 1;
+                    continue;
+                }
+                return true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 fn bash(cwd: &mut PathBuf, a: &Value, cfg: &Config, sb: &crate::sandbox::Ctx) -> Result<String, String> {
     let cmd = &fix_slash(cwd, sa(a, "cmd"));
     if !cwd.is_dir() {
@@ -507,12 +541,18 @@ fn bash(cwd: &mut PathBuf, a: &Value, cfg: &Config, sb: &crate::sandbox::Ctx) ->
         }
     }
     let err = String::from_utf8_lossy(&o.stderr);
-    let hint = match (ran, o.status.success()) {
-        (crate::sandbox::Ran::Sandboxed, false) if o.status.code() == Some(crate::sandbox::NO_DESKTOP_EXIT) => format!("\n{}", crate::sandbox::NO_DESKTOP_HINT),
-        (crate::sandbox::Ran::Sandboxed, false) => crate::sandbox::hint(&format!("{out}{err}")).map(|h| format!("\n{h}")).unwrap_or_default(),
+    let sandboxed = ran == crate::sandbox::Ran::Sandboxed;
+    let hint = match (sandboxed, o.status.success()) {
+        (true, false) if o.status.code() == Some(crate::sandbox::NO_DESKTOP_EXIT) => format!("\n{}", crate::sandbox::NO_DESKTOP_HINT),
+        (true, false) => crate::sandbox::hint(&format!("{out}{err}")).map(|h| format!("\n{h}")).unwrap_or_default(),
         _ => String::new(),
     };
-    Ok(cap(format!("exit {}\n{out}{err}{moved}{killed}{hint}", o.status.code().unwrap_or(-1))))
+    let bg_note = if sandboxed && !outside && has_shell_bg(cmd) {
+        "\n(note: processes started with '&' are killed when this bash call ends; start servers with background=true so later commands and Chrome can reach localhost)"
+    } else {
+        ""
+    };
+    Ok(cap(format!("exit {}\n{out}{err}{moved}{killed}{hint}{bg_note}", o.status.code().unwrap_or(-1))))
 }
 
 fn grep(cwd: &Path, a: &Value) -> Result<String, String> {
@@ -847,12 +887,13 @@ teammates (online, role, sessions), files a teammate is editing now, and live gi
         "bash" => {
             let what = if crate::platform::shell() == crate::platform::Shell::PowerShell { "Run a PowerShell command (Windows)." } else { "Run a shell command." };
             let sandbox = if !crate::sandbox::enabled(crate::config::load_cached()) || crate::sandbox::unavailable().is_some() { "" } else {
-                " It runs in a sandbox: writes only in the project, temp and package caches; secrets unreadable; network only via an \
-allowlist the user approves per host; on localhost only servers this tab started with background=true. unsandboxed=true reruns it outside (the user is asked); use it only after the sandbox blocked something needed." };
+                " It runs in a sandbox: writes only in the project, added folders, temp and package caches; secrets unreadable; network only via an \
+allowlist the user approves per host; on localhost only servers this tab started with background=true. unsandboxed=true reruns it outside (the user is asked); \
+use it only after the sandbox blocked something needed, never for a dead localhost server." };
             let mut s = schema(name, &format!("{what} Stopped after 120 s; long output is cut, and says so; a cd carries over to the next call. \
-background=true starts it in the background (servers, watchers, long builds; a `cmd &` dies when the call ends, so start servers this way, \
-then curl them from later calls) and returns a task id with its first 2 s of output; \
-read more with task_output, stop it with task_stop.{sandbox}"),
+background=true starts it in the background (servers, watchers, long builds) and returns a task id with its first 2 s of output; \
+processes started with shell '&' are killed when the call returns (so later commands and headless Chrome get connection refused): \
+always use background=true for servers, read more with task_output, stop it with task_stop.{sandbox}"),
                                &[("cmd", "string"), ("background", "boolean")], &["cmd"]);
             if !sandbox.is_empty() {
                 s["function"]["parameters"]["properties"]["unsandboxed"] = json!({"type": "boolean"});
@@ -1346,7 +1387,7 @@ mod confined_tests {
 
 #[cfg(test)]
 mod danger_tests {
-    use super::{dangerous, temp_rm_only};
+    use super::{dangerous, has_shell_bg, temp_rm_only};
     use std::path::Path;
 
     #[test]
@@ -1382,5 +1423,34 @@ mod danger_tests {
         assert!(!temp_rm_only("rm -rf /tmp/x; sudo reboot", cwd));
         assert!(!temp_rm_only("rm -rf $HOME/x", cwd));
         assert!(!temp_rm_only("cd /tmp && cd /home/k && rm -rf proj", cwd));
+    }
+
+    #[test]
+    fn shell_bg_detection() {
+        for c in [
+            "python3 -m http.server 8741 &",
+            "(python3 -m http.server 8741 >/tmp/log 2>&1 &)",
+            "cd /p && (python3 -m http.server 8741 >/tmp/kp-server.log 2>&1 &)",
+            "sleep 10 & echo hi",
+            "foo&",
+            "echo \"a\\\"b\" &",
+        ] {
+            assert!(has_shell_bg(c), "should detect background &: {c}");
+        }
+        for c in [
+            "a && b",
+            "cmd 2>&1",
+            "cmd &>/dev/null",
+            "cmd &>> /tmp/log",
+            "cmd |& tee /tmp/log",
+            "cmd <&-",
+            "curl \"http://localhost:8741/?a=1&b=2\"",
+            "echo 'a & b'",
+            r"echo a \& b",
+            "echo ok # comment &",
+            "& 'C:\\tool.exe'",
+        ] {
+            assert!(!has_shell_bg(c), "should not match: {c}");
+        }
     }
 }

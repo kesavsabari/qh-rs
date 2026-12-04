@@ -119,6 +119,8 @@ pub struct Member {
     /// the project, fixed when the session starts: file tools write here without asking, and
     /// sandboxed commands may write here (a `cd` elsewhere doesn't move it)
     pub root: PathBuf,
+    /// additional folders granted read/write access via --add-dir or /add-dir
+    pub extra_dirs: Mutex<Vec<PathBuf>>,
     /// this session's allowlist proxy for sandboxed commands, started on first use: (port, Unix socket)
     proxy: std::sync::OnceLock<Option<(u16, Option<PathBuf>)>>,
     pub msgs: Mutex<Vec<Value>>,
@@ -158,9 +160,13 @@ impl Member {
         lock(&self.cwd).clone()
     }
 
+    pub fn extra_dirs(&self) -> Vec<PathBuf> {
+        lock(&self.extra_dirs).clone()
+    }
+
     /// The sandbox context as it stands, without starting the proxy (for /sandbox).
     pub fn sandbox_now(&self) -> crate::sandbox::Ctx {
-        crate::sandbox::Ctx { root: self.root.clone(), proxy: self.proxy.get().cloned().flatten(), tab: self.name.clone(),
+        crate::sandbox::Ctx { root: self.root.clone(), extra_dirs: self.extra_dirs(), proxy: self.proxy.get().cloned().flatten(), tab: self.name.clone(),
                               stop: Some(self.cancel.clone()) }
     }
 
@@ -205,6 +211,21 @@ pub struct Hub {
     pub cost_warn: crate::usage::Warn,
     /// dollars added to the budgets by answering "always" to a budget ask: (session, day)
     pub budget_raise: Mutex<(f64, f64)>,
+}
+
+const EXTRA_DIRS_PREFIX: &str = "Additional writable folders: ";
+
+fn with_extra_dirs_line(sys: &str, dirs: &[PathBuf]) -> String {
+    let has = sys.lines().any(|l| l.starts_with(EXTRA_DIRS_PREFIX));
+    if dirs.is_empty() && !has {
+        return sys.to_string();
+    }
+    let mut lines: Vec<String> = sys.lines().filter(|l| !l.starts_with(EXTRA_DIRS_PREFIX)).map(String::from).collect();
+    if !dirs.is_empty() {
+        let list: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+        lines.push(format!("{EXTRA_DIRS_PREFIX}{}", list.join(", ")));
+    }
+    lines.join("\n")
 }
 
 fn hubs_dir() -> PathBuf {
@@ -353,7 +374,7 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
         *lock(&m.purpose) = role.to_string();
         m.named.store(false, Relaxed);
         let profile = lock(&m.set).profile.clone();
-        let sys = self.system_msg(&m.name, &profile, role, &m.cwd());
+        let sys = with_extra_dirs_line(&self.system_msg(&m.name, &profile, role, &m.cwd()), &m.extra_dirs());
         let mut msgs = lock(&m.msgs);
         if let Some(first) = msgs.first_mut() {
             first["content"] = sys.into();
@@ -362,6 +383,58 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
         drop(msgs);
         self.save();
         self.changed();
+    }
+
+    fn sync_extra_dirs(&self, m: &Member) {
+        let dirs = m.extra_dirs();
+        let mut msgs = lock(&m.msgs);
+        let updated = msgs.first().and_then(|f| f["content"].as_str()).and_then(|s| {
+            let u = with_extra_dirs_line(s, &dirs);
+            (u != s).then_some(u)
+        });
+        if let Some(u) = updated {
+            msgs[0]["content"] = u.into();
+            m.touched(&msgs);
+        }
+    }
+
+    /// Grant this tab read/write access to another folder alongside its project root.
+    pub fn add_dir(&self, m: &Member, path: &Path) -> Result<PathBuf, String> {
+        if path.as_os_str().is_empty() {
+            return Err("folder path is empty".into());
+        }
+        let resolved = tools::resolve(&m.cwd(), &path.to_string_lossy());
+        let dir = crate::sandbox::valid_extra_dir(&resolved)?;
+        if dir != m.root {
+            let mut dirs = lock(&m.extra_dirs);
+            if !dirs.contains(&dir) {
+                dirs.push(dir.clone());
+            }
+        }
+        self.sync_extra_dirs(m);
+        self.save();
+        self.changed();
+        Ok(dir)
+    }
+
+    /// Revoke a previously added writable folder from this tab.
+    pub fn remove_dir(&self, m: &Member, path: &Path) -> Result<PathBuf, String> {
+        if path.as_os_str().is_empty() {
+            return Err("folder path is empty".into());
+        }
+        let resolved = tools::resolve(&m.cwd(), &path.to_string_lossy());
+        let target = crate::sandbox::canon(&resolved);
+        let removed = {
+            let mut dirs = lock(&m.extra_dirs);
+            let Some(i) = dirs.iter().position(|d| d == &target || d == &resolved || d.as_path() == path) else {
+                return Err(format!("not an added folder: {}", path.display()));
+            };
+            dirs.remove(i)
+        };
+        self.sync_extra_dirs(m);
+        self.save();
+        self.changed();
+        Ok(removed)
     }
 
     /// A spawned worker gets no `spawn`: it does its task and reports back, instead of
@@ -406,6 +479,7 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
             name: name.into(), purpose: Mutex::new(purpose.into()), spawner: spawner.into(),
             session: Mutex::new(path.clone()),
             root: crate::sandbox::canon(&cwd),
+            extra_dirs: Mutex::new(vec![]),
             proxy: std::sync::OnceLock::new(),
             cwd: Mutex::new(cwd),
             msgs: Mutex::new(msgs),
@@ -437,7 +511,8 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
             set.profile = p.into();
             set.tools = self.tools_for(p, !m.spawner.is_empty());
         }
-        let msgs = vec![json!({"role": "system", "content": self.system_msg(&m.name, &set.profile, &Self::prompt_role(m), &m.cwd())})];
+        let sys = with_extra_dirs_line(&self.system_msg(&m.name, &set.profile, &Self::prompt_role(m), &m.cwd()), &m.extra_dirs());
+        let msgs = vec![json!({"role": "system", "content": sys})];
         m.touched(&msgs);
         *lock(&m.msgs) = msgs;
         *lock(&m.turn) = new_turn(&path);
@@ -466,7 +541,8 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
         let ms: Vec<Value> = lock(&self.members).iter().map(|m| json!({
             "name": m.name, "profile": lock(&m.set).profile, "purpose": *lock(&m.purpose), "named": m.named.load(Relaxed), "spawner": m.spawner,
             "session": lock(&m.session).display().to_string(), "cwd": m.cwd().display().to_string(),
-            "root": m.root.display().to_string(), "model": lock(&m.set).model.clone(), "provider": lock(&m.set).provider.clone()})).collect();
+            "root": m.root.display().to_string(), "extra_dirs": m.extra_dirs().iter().map(|d| d.display().to_string()).collect::<Vec<_>>(),
+            "model": lock(&m.set).model.clone(), "provider": lock(&m.set).provider.clone()})).collect();
         let _ = std::fs::create_dir_all(hubs_dir());
         let _ = std::fs::write(hubs_dir().join(format!("{}.json", self.id)),
                                serde_json::to_string_pretty(&json!({"members": ms})).unwrap_or_default());
@@ -482,6 +558,7 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
     pub fn restore(&self, path: &Path) {
         let data: Value = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        let mut restored = false;
         for d in data["members"].as_array().into_iter().flatten() {
             let g = |k: &str| d[k].as_str().unwrap_or("").to_string();
             let sp = PathBuf::from(g("session"));
@@ -492,6 +569,7 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
             let role = if named { String::new() } else { g("purpose") };
             if let Ok(m) = self.add(&g("name"), Some(p.as_str()).filter(|p| !p.is_empty()), &role, &g("spawner"),
                                     Some(sp).filter(|p| p.exists()), false, root) {
+                restored = true;
                 if let Some(c) = cwd.filter(|c| c.is_dir()) {
                     *lock(&m.cwd) = c; // where its last `cd` left it, inside or outside the project
                 }
@@ -499,12 +577,28 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
                     *lock(&m.purpose) = g("purpose");
                     m.named.store(true, Relaxed);
                 }
+                let mut extras = vec![];
+                for raw in d["extra_dirs"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+                    // re-validate on restore: a folder may have been deleted or turned into a symlink
+                    if let Ok(dir) = crate::sandbox::valid_extra_dir(Path::new(raw)) {
+                        if dir != m.root && !extras.contains(&dir) {
+                            extras.push(dir);
+                        }
+                    }
+                }
+                if !extras.is_empty() {
+                    *lock(&m.extra_dirs) = extras;
+                    self.sync_extra_dirs(&m);
+                }
                 let mut s = lock(&m.set);
                 if !g("model").is_empty() {
                     s.model = g("model");
                     s.provider = g("provider");
                 }
             }
+        }
+        if restored {
+            self.save();
         }
     }
 
@@ -820,7 +914,7 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
                 Err(_) => None, // no proxy: commands get no network
             }
         });
-        crate::sandbox::Ctx { root: m.root.clone(), proxy: proxy.clone(), tab: m.name.clone(), stop: Some(m.cancel.clone()) }
+        crate::sandbox::Ctx { root: m.root.clone(), extra_dirs: m.extra_dirs(), proxy: proxy.clone(), tab: m.name.clone(), stop: Some(m.cancel.clone()) }
     }
 
     /// (window, compact-at) for a session. A local model gets the configured window (what fits
@@ -1097,10 +1191,18 @@ Use tell_team (to=\"{login}\") to hand them work, or ask_team to ask them someth
                 let cwd = me.cwd();
                 match self.add(&name, profile.as_deref(), &purpose, &me.name, None, false, Some(cwd.clone())) {
                     Ok(w) => {
-                        // a worker runs on its parent's model and provider
+                        // a worker runs on its parent's model, provider and extra writable folders
                         let (model, provider) = { let s = lock(&me.set); (s.model.clone(), s.provider.clone()) };
-                        let mut s = lock(&w.set);
-                        (s.model, s.provider) = (model, provider);
+                        {
+                            let mut s = lock(&w.set);
+                            (s.model, s.provider) = (model, provider);
+                        }
+                        let extra: Vec<PathBuf> = me.extra_dirs().into_iter().filter(|d| *d != w.root).collect();
+                        if !extra.is_empty() {
+                            *lock(&w.extra_dirs) = extra;
+                            self.sync_extra_dirs(&w);
+                            self.save();
+                        }
                     }
                     Err(e) => return format!("error: {e}"),
                 }
@@ -1641,5 +1743,54 @@ marker exists: {}; output: {out}", marker.exists());
         assert!(lock(&m.ctl).inbox.is_empty());
         assert_eq!(session::load(&lock(&m.session)).last().unwrap(), &msg3);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn add_dir_and_remove_dir_persist_and_update_sandbox_and_prompt() {
+        let _env = lock(&ENV);
+        let base = std::env::temp_dir().join(format!("qh-add-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, extra1, extra2) = (base.join("proj"), base.join("extra1"), base.join("extra2"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&extra1).unwrap();
+        std::fs::create_dir_all(&extra2).unwrap();
+        std::env::set_var("QH_STATE_DIR", base.join("state"));
+        let sys = |m: &Member| lock(&m.msgs)[0]["content"].as_str().unwrap_or("").to_string();
+
+        let hub = Hub::new(crate::config::load_defaults(), Some("ad1".into()), Box::new(|_, _| {}), false);
+        let m = hub.add("main", None, "", "", None, false, Some(root.clone())).unwrap();
+        assert!(m.sandbox_now().extra_dirs.is_empty());
+        assert!(!sys(&m).contains(EXTRA_DIRS_PREFIX));
+
+        assert!(hub.add_dir(&m, &crate::config::home()).is_err(), "home must be refused");
+        let added1 = hub.add_dir(&m, &extra1).unwrap();
+        let added2 = hub.add_dir(&m, &extra2).unwrap();
+        assert_eq!(m.sandbox_now().extra_dirs, vec![added1.clone(), added2.clone()]);
+        assert!(crate::sandbox::describe(&m.sandbox_now(), &hub.cfg).contains(&added1.display().to_string()));
+        assert!(sys(&m).contains(&format!("{EXTRA_DIRS_PREFIX}{}, {}", added1.display(), added2.display())));
+
+        // role change and reset keep the added folders in the system prompt
+        hub.set_role(&m, "backend");
+        assert!(sys(&m).contains(&added1.display().to_string()));
+        hub.reset(&m, None);
+        assert!(sys(&m).contains(&added1.display().to_string()));
+
+        // save and restore into a new hub preserves extra_dirs, sandbox_now(), and system prompt
+        let hub2 = Hub::new(crate::config::load_defaults(), Some("ad2".into()), Box::new(|_, _| {}), false);
+        hub2.restore(&hubs_dir().join("ad1.json"));
+        let m2 = hub2.get("main").unwrap();
+        assert_eq!(m2.sandbox_now().extra_dirs, vec![added1.clone(), added2.clone()]);
+        assert!(sys(&m2).contains(&added1.display().to_string()));
+
+        // remove_dir removes entries, drops the prompt line when empty, and rejects unknown folders
+        assert!(hub2.remove_dir(&m2, &base.join("unknown")).is_err());
+        assert_eq!(hub2.remove_dir(&m2, &extra1).unwrap(), added1);
+        assert_eq!(m2.sandbox_now().extra_dirs, vec![added2.clone()]);
+        assert!(sys(&m2).contains(&format!("{EXTRA_DIRS_PREFIX}{}", added2.display())));
+        assert_eq!(hub2.remove_dir(&m2, &extra2).unwrap(), added2);
+        assert!(m2.sandbox_now().extra_dirs.is_empty());
+        assert!(!sys(&m2).contains(EXTRA_DIRS_PREFIX));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

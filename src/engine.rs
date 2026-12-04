@@ -464,12 +464,13 @@ fn fetch(hub: &Arc<Hub>, m: &Arc<Member>, goal: &str) -> String {
         for c in calls {
             let name = c["function"]["name"].as_str().unwrap_or("").to_string();
             let args = parse_args(&c["function"]["arguments"]);
+            let extra = m.extra_dirs();
             let out = if !crate::route::fetch_allowed(&name) || !args.is_object() {
                 format!("error: {name} isn't allowed: lookups only ({})", crate::route::FETCH_TOOLS.join(", "))
-            } else if let Some(why) = crate::sandbox::guard(&name, &args, &cwd, &m.root, &hub.cfg) {
+            } else if let Some(why) = crate::sandbox::guard(&name, &args, &cwd, &m.root, &extra, &hub.cfg) {
                 format!("error: not here: it {why}")
             } else {
-                tools::call(&name, &args, &hub.cfg, &mut cwd, &hub.limits(m), &crate::sandbox::Ctx { root: m.root.clone(), proxy: None, tab: m.name.clone(), stop: None })
+                tools::call(&name, &args, &hub.cfg, &mut cwd, &hub.limits(m), &crate::sandbox::Ctx { root: m.root.clone(), extra_dirs: extra, proxy: None, tab: m.name.clone(), stop: None })
             };
             // no notices here: the UI pins this result to the fetch line, and a note in between would unpin it
             if !out.starts_with("error") {
@@ -543,7 +544,7 @@ Saying what the code does today is 'PROMISE: no'.")}));
         for c in calls {
             let name = c["function"]["name"].as_str().unwrap_or("").to_string();
             let args = parse_args(&c["function"]["arguments"]);
-            let guarded = crate::sandbox::guard(&name, &args, &cwd, &m.root, &hub.cfg);
+            let guarded = crate::sandbox::guard(&name, &args, &cwd, &m.root, &[], &hub.cfg);
             let out = if let Some(why) = guarded {
                 format!("error: not here: it {why}")
             } else if schemas.iter().any(|s| s["function"]["name"] == name.as_str()) && read_only(hub, &name, &args) {
@@ -593,7 +594,7 @@ pub(crate) fn side_dispatch(hub: &Arc<Hub>, m: &Arc<Member>, name: &str, args: &
         None => args.clone(),
     };
     let guard_name = if matches!(name, "goto_definition" | "hover") { "read_file" } else { name };
-    if let Some(why) = crate::sandbox::guard(guard_name, &args, cwd, &m.root, &hub.cfg) {
+    if let Some(why) = crate::sandbox::guard(guard_name, &args, cwd, &m.root, &[], &hub.cfg) {
         return format!("error: not allowed in side chat: it {why}");
     }
     // the user's hooks see side-chat calls too: a policy that blocks a tool must hold here as well
@@ -617,7 +618,7 @@ pub(crate) fn side_dispatch(hub: &Arc<Hub>, m: &Arc<Member>, name: &str, args: &
         }
         "goto_definition" | "hover" | "web_search" | "web_fetch" => {
             let mut cwd = cwd.to_path_buf();
-            let sb = crate::sandbox::Ctx { root: m.root.clone(), proxy: None, tab: m.name.clone(), stop: None };
+            let sb = crate::sandbox::Ctx { root: m.root.clone(), extra_dirs: m.extra_dirs(), proxy: None, tab: m.name.clone(), stop: None };
             tools::call(name, &args, &hub.cfg, &mut cwd, &hub.limits(m), &sb)
         }
         _ => format!("error: {name} isn't available in side chat (read-only tools only)"),
@@ -1259,7 +1260,8 @@ relevant files first, then call ask_model again with the code, error or plan pas
     }
     // a secret, a write outside the project, a protected path, an unsandboxed run: asked in every mode
     let mut approved = None; // the agent never sees the card, so it's told the user approved
-    if let Some(why) = crate::sandbox::guard(name, &args, &cwd, &m.root, &hub.cfg) {
+    let extra = m.extra_dirs();
+    if let Some(why) = crate::sandbox::guard(name, &args, &cwd, &m.root, &extra, &hub.cfg) {
         if !hub.confirm(m, name, &args, Some(&why)) {
             return format!("denied by user: it {why}. Don't try another way around it; ask the user if it's needed.");
         }
@@ -1282,7 +1284,7 @@ relevant files first, then call ask_model again with the code, error or plan pas
         (users.len().saturating_sub(1), users.last().and_then(|x| x["content"].as_str()).unwrap_or("").to_string())
     };
     lock(&m.turn).ckpt.snapshot(name, &args, &cwd, turn, &prompt);
-    let sb = if name == "bash" { hub.sandbox_ctx(m) } else { crate::sandbox::Ctx { root: m.root.clone(), proxy: None, tab: m.name.clone(), stop: None } };
+    let sb = if name == "bash" { hub.sandbox_ctx(m) } else { crate::sandbox::Ctx { root: m.root.clone(), extra_dirs: extra, proxy: None, tab: m.name.clone(), stop: None } };
     // `/allow localhost:3000`: addresses the user let this session's browser open
     let browse: Vec<String> = if crate::browser::TOOLS.contains(&name) {
         lock(&m.set).allow.iter().filter_map(|r| r.strip_prefix("browse:")).map(String::from).collect()

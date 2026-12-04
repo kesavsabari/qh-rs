@@ -41,6 +41,7 @@
     <a href="#team">Team mode</a>
     <a href="#team-start">Start a team</a>
     <a href="#team-use">See and message teammates</a>
+    <a href="#team-roles">Team roles</a>
     <a href="#team-safety">Privacy and safety</a>
     <div class="grp">Make it yours</div>
     <a href="#instructions">Project instructions</a>
@@ -255,6 +256,8 @@ jobs:
     <tr><td><code>/new --worktree name</code> · <code>/worktree</code></td><td>Give a tab its own git worktree (<code>.qh/worktrees/name</code>, branch <code>qh/name</code>) so two agents never edit the same checkout</td></tr>
     <tr><td><code>/merge</code> · <code>/merge --discard</code></td><td>Show the worktree's diff, then commit and merge it into its base branch (refused if the main checkout has uncommitted changes; a conflict is aborted), or remove it after a confirm</td></tr>
     <tr><td><code>/team</code></td><td>Your team: who's online, read or message their sessions; in a team, the team room (Ctrl+T)</td></tr>
+    <tr><td><code>/roles</code></td><td>Team roles: who may do what on your machine (<a href="#team-roles">below</a>)</td></tr>
+    <tr><td><code>/stop name</code></td><td>Stop a worker this tab spawned (<kbd>Ctrl</kbd>+<kbd>X</kbd>)</td></tr>
     <tr><td><code>/dm &lt;login&gt; &lt;text&gt;</code></td><td>A private message to a teammate: only the two of you can read it</td></tr>
     <tr><td><code>/team group &lt;name&gt; &lt;login&gt;…</code></td><td>A private group chat; <code>/team group</code> lists yours</td></tr>
     <tr><td><code>/map</code></td><td>Live map of tabs and the messages between them</td></tr>
@@ -271,6 +274,8 @@ jobs:
     <tr><td><kbd>Ctrl</kbd>+<kbd>G</kbd> · <kbd>Ctrl</kbd>+<kbd>B</kbd></td><td>Grid of tabs · agent map</td></tr>
     <tr><td><kbd>Ctrl</kbd>+<kbd>O</kbd></td><td>Open the last tool output</td></tr>
     <tr><td><kbd>Ctrl</kbd>+<kbd>Y</kbd></td><td>Side chat about a message (<code>/btw</code>)</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>X</kbd></td><td>Stop a worker this tab spawned</td></tr>
+    <tr><td><kbd>Tab</kbd> on an empty input</td><td>Take the greyed suggested next step</td></tr>
     <tr><td>Drag with the mouse</td><td>Select text; it's copied when you let go</td></tr>
     <tr><td><kbd>Shift</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd>, <kbd>PgUp</kbd> · <kbd>PgDn</kbd>, or the trackpad</td><td>Scroll</td></tr>
     <tr><td><kbd>Ctrl</kbd>+<kbd>Q</kbd></td><td>Quit</td></tr>
@@ -280,6 +285,7 @@ jobs:
 <section id="tabs">
   <h2>Several agents at once</h2>
   <p>Each tab is its own agent with its own model and folder. They can work in parallel and talk to each other: one tab can ask another a question, hand it a job, or start a helper. Give a tab a job with <code>/role</code> (for example "tests"), and others send related work to it. <kbd>Ctrl</kbd>+<kbd>G</kbd> shows up to four tabs side by side; <kbd>Ctrl</kbd>+<kbd>B</kbd> shows the live map.</p>
+  <p>Workers a tab starts show in a panel under its chat while they run: one line each, with a spinner, the step it's on and how long it's been going. <kbd>Ctrl</kbd>+<kbd>X</kbd> stops one. A finished worker stays there, marked done, for half a minute.</p>
 </section>
 
 <section id="undo">
@@ -322,6 +328,28 @@ jobs:
   <p>Chat is for people: nothing in it ever reaches an agent unless you paste it into a session yourself.</p>
   <p>Notifications (requests, pings, private messages, a teammate's answer) follow the <code>notify</code> setting and show only while the terminal isn't focused; <code>notify = "off"</code> silences them.</p>
   <p>Each of you works in your own clone: there's no shared folder, and nothing you write reaches a teammate by itself. While you're both online, their agent can read a file from your working copy over the encrypted direct line (<code>read_team_file</code>), uncommitted changes included, and see which files you've changed (<code>list_team_files</code>). It's read-only, answered in seconds without asking you, and every read shows in your team Activity, like <code>alex's agent read server.js</code>. To hand over finished work, the agent commits it to a branch <code>qh/&lt;login&gt;/&lt;topic&gt;</code>, pushes it (you're asked first) and tells the teammate the branch name.</p>
+</section>
+
+<section id="team-roles">
+  <h2>Team roles</h2>
+  <p>Like IAM for your team: a lead decides who may do what, every machine checks it for itself, and on your own machine the team can only take away, never add.</p>
+  <ol class="steps">
+    <li><b>Set it up.</b> <code>/roles setup</code> makes you the first lead (<code>/roles setup sam</code> makes two). If GitHub says you're a repo admin, teammates take it at once; otherwise each of them is asked once (<code>/roles accept</code>). Until then nothing changes.</li>
+    <li><b>Give roles.</b> <code>/roles alex trusted</code>, or for a while: <code>/roles alex maintainer for=14d</code>. Everyone else is a member.</li>
+    <li><b>Make your own.</b> In the team room (<kbd>Ctrl</kbd>+<kbd>T</kbd>), open <b>Roles</b> and press <kbd>n</kbd>: name it, start from a built-in role, tick what it may do (risky ones are marked), and pick which folders it may read and change. Enter signs it.</li>
+  </ol>
+  <table>
+    <tr><th>Role</th><th>May</th></tr>
+    <tr><td>viewer</td><td>see who's online, read their chats, chat</td></tr>
+    <tr><td>member</td><td>+ ask your agents, send work (you accept it), use the web in it, hand over</td></tr>
+    <tr><td>trusted</td><td>+ questions answered without asking you, promises</td></tr>
+    <tr><td>maintainer</td><td>+ run commands in their work, work that starts on its own, invite, give roles up to trusted</td></tr>
+    <tr><td>lead</td><td>everything, including defining roles</td></tr>
+  </table>
+  <p><b>Your machine has the last word.</b> A teammate gets the strictest of your own rule for them, their team role, and any limit you add: <code>/roles local alex deny run</code>, <code>/roles local alex write src/**</code>. Work that starts without your yes needs their role to allow it <i>and</i> <code>/roles local alex auto-accept</code> on your machine. If their role later grows, that opt-in turns off again.</p>
+  <p><b>Limits hold below the model.</b> In a teammate's accepted work, file tools only write where their role allows; commands need <code>run</code> and can't run at all when their files are limited to some folders; the web needs <code>web</code>; and it can't pass the job to a sub-agent or another tab to get around that. <code>.env</code> files, keys and <code>.git</code> are never shared, and <code>/roles never infra/prod/**</code> adds paths nobody's work touches, leads included. A role can cap what their work may cost you (<code>spend=2,10</code>: $2 a request, $10 a day); past it, qh asks you.</p>
+  <p><b>When something's off, it fails closed.</b> Every change is signed and linked to the one before; a forged, broken or rewritten history stops at the last good version, with a warning. Not synced for 10 minutes: nothing starts on its own. With two or more leads, giving lead or run-plus-auto-accept needs both. A lead can stop someone at once (<code>/roles stop alex</code>) if a key may be stolen. New laptop: <code>/roles rekey</code>. No lead seen for 14 days: two trusted teammates can sign a reroot, and each of you says yes to it.</p>
+  <p><code>/roles</code> shows the team's roles, <code>/roles why alex</code> each answer and why, <code>/roles log</code> the history and recent decisions, and <code>/roles off</code> goes back to your own rules on this machine.</p>
 </section>
 
 <section id="team-safety">
@@ -413,6 +441,7 @@ trusted = false   <span class="c"># true: run its tools without asking</span></c
     <tr><td><code>mode</code></td><td>Start mode: <code>ask</code>, <code>auto-edit</code>, <code>auto</code> or <code>plan</code></td></tr>
     <tr><td><code>profile</code></td><td>Tool set: <code>coding</code>, <code>general</code>, <code>browser</code> or <code>all</code></td></tr>
     <tr><td><code>smart_approvals</code></td><td>In <code>auto</code>, let the model pass clearly safe risky commands (default <code>true</code>)</td></tr>
+    <tr><td><code>suggestions</code></td><td>After a turn, show a greyed next step in the empty input; <kbd>Tab</kbd> takes it (default <code>true</code>)</td></tr>
     <tr><td><code>allow</code></td><td>Commands that never need approval, e.g. <code>["cargo*", "npm test"]</code></td></tr>
     <tr><td><code>browser_headless</code></td><td><code>true</code> hides the browser window the agent uses</td></tr>
     <tr><td><code>notify</code></td><td>When a turn over 10&nbsp;s ends or a permission waits while the terminal is in the background: <code>"auto"</code> (default) rings the bell and sends a terminal notification; <code>"desktop"</code> also uses <code>notify-send</code> or <code>osascript</code>; <code>"off"</code> stays quiet</td></tr>

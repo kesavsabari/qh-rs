@@ -2,6 +2,23 @@
 
 Each version starts with a one-line summary; the website shows it once the version is no longer recent.
 
+## 0.2.12 — unreleased
+
+Team roles like IAM: a lead decides who may do what, signed and checked on every machine, and your own machine can only be narrowed, never widened. Plus clickable links, suggested next steps and a live panel for workers.
+
+- **Team roles.** `/roles setup` makes you the team's first lead (a repo admin is taken at once; anyone else is accepted by each teammate once). Built-in roles: viewer, member, trusted, maintainer, lead. A lead gives roles with `/roles <who> <role>`, optionally for a while (`for=14d`).
+- **Your own roles, picked like IAM permissions.** The team room's Roles page has a checklist editor: every action in plain words, grouped (seeing, questions, work, team admin), the risky ones marked, and file access as "whole project", "only these folders" or "none". A line shows what the role allows as you tick. `/roles define` does the same from the prompt, with spend caps (`spend=2,10`) and which tabs work may go to (`tabs=api`).
+- **The team can only take away.** What a teammate may do on your machine is your own rule, their team role and any limit you set (`/roles local`), whichever is strictest. Work that starts on its own needs their role to allow it and your own opt-in on your machine.
+- **Limits hold below the model.** A teammate's accepted work can only write where their role allows, can't run commands without `run` (and never with folder limits), can't use the web without `web`, and can't hand work to a sub-agent or another tab to get around that. Secrets (`.env`, keys, `.git`) are off for every role, and a lead can add team-wide never-paths that bind leads too.
+- **Fail-safe.** Every change is signed and chained; a forged, broken or rewritten history stops at the last good version. Policy not synced for 10 minutes: nothing starts on its own. A revoke that crossed with another lead's change still takes effect. With two or more leads, giving lead or run-plus-auto-accept needs both. A lead can stop a suspected stolen key at once. A lead on a new laptop moves their key with `/roles rekey`. Without a lead for 14 days, two trusted teammates can reroot.
+- **Explainable.** `/roles why <who>` shows every action's answer and the reason; `/roles log` shows the history and the last decisions; `/roles test <who> <action> [path]` tries one; `/roles off` goes back to your own rules on this machine.
+- **Clickable links.** URLs and existing file paths in the chat open with a click in terminals that support it (`QH_NO_LINKS=1` turns it off).
+- **Suggested next step.** After a turn, a greyed suggestion sits in the empty input; Tab takes it. `suggestions = false` turns it off.
+- **Live worker panel.** Workers a tab spawns show under it, each with its own spinner, last step and time; Ctrl+X (or `/stop <name>`) stops one.
+- **Team sync problems are said out loud.** A sync problem that lasts 15 seconds gets one line, and another when it's fixed; the team room's header shows it while it lasts.
+- **Marking a handover done tells the sender.** Their "You asked" row moves to done.
+- **Fixes.** `/rewind` shows `/review` instead of its long built-in prompt; the "remind the model to write" nudge no longer fires on "I don't want to write it"; "1 teammate" in the room header.
+
 ## 0.2.11 — 2026-12-04
 
 A chat that feels alive, an auto mode that judges commands instead of just asking, and rewind, review and export built in.

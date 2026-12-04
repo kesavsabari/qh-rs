@@ -862,7 +862,7 @@ read more with task_output, stop it with task_stop.{sandbox}"),
         "task_output" => schema(name, "New output of a background task since the last read (its last 2000 lines at most), and whether it still runs. tail_lines keeps only the last n.", &[("id", "string"), ("tail_lines", "integer")], &["id"]),
         "task_stop" => schema(name, "Stop a background task and everything it started.", &[("id", "string")], &["id"]),
         "past_sessions" => schema(name, "This folder's earlier sessions. No args: list them newest first (id, date, first message). \
-query: search their messages for text, with session ids. id: read that session's conversation (tool steps folded).", &[("query", "string"), ("id", "string")], &[]),
+query: ranked search over titles and messages (multi-term AND, OR / |, \"exact phrases\", stemmed). id: read that session's conversation (tool steps folded).", &[("query", "string"), ("id", "string")], &[]),
         "grep" => schema(name, "Search files recursively for a regex. Long lines show only ~200 chars around each match. only_matching=true prints just the matched text. When results don't fit, the output ends with the offset to pass for the next page.", &[("pattern", "string"), ("path", "string"), ("only_matching", "boolean"), ("offset", "integer")], &["pattern"]),
         "web_fetch" => schema(name, "Fetch a URL as plain text (20 s at most; long pages are cut). It doesn't run JavaScript: use the browser tools for pages that need it.", &[("url", "string")], &["url"]),
         "web_search" => schema(name, "Search the web (DuckDuckGo) for numbered results: title, URL, snippet. max_results defaults to 8 (at most 20). \

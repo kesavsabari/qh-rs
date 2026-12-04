@@ -11,6 +11,7 @@ pub struct Checkpoints {
 }
 
 /// One tool call's snapshot, tagged with the user message (0-based) whose turn made it.
+#[derive(Clone)]
 struct Snap {
     turn: usize,
     prompt: String,
@@ -121,6 +122,41 @@ impl Checkpoints {
         names
     }
 
+    /// Copy snapshots with `turn <= max_turn` into `dst_dir` so a forked tab can /undo and /diff
+    /// turns before its fork point without touching `self`.
+    pub fn clone_until(&self, max_turn: usize, dst_dir: &Path) -> Checkpoints {
+        let kept: Vec<Snap> = self.stack.iter().filter(|s| s.turn <= max_turn).cloned().collect();
+        let mut original = Map::new();
+        for s in &kept {
+            for p in s.files.keys() {
+                if !original.contains_key(p) {
+                    if let Some(v) = self.original.get(p) {
+                        original.insert(p.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        if !kept.is_empty() {
+            let _ = std::fs::create_dir_all(dst_dir);
+            for (i, snap) in kept.iter().enumerate() {
+                let _ = std::fs::write(dst_dir.join(format!("{}.json", i + 1)), snap.to_json().to_string());
+            }
+            let _ = std::fs::write(dst_dir.join("original.json"), Value::Object(original.clone()).to_string());
+        }
+        Checkpoints { dir: dst_dir.to_path_buf(), stack: kept, original }
+    }
+
+    /// Absolute paths touched in `from_turn` or later, in order, without duplicates.
+    pub fn files_since(&self, from_turn: usize) -> Vec<String> {
+        let mut out = vec![];
+        for s in self.stack.iter().filter(|s| s.turn >= from_turn) {
+            for p in s.files.keys() {
+                if !out.contains(p) { out.push(p.clone()) }
+            }
+        }
+        out
+    }
+
     /// Every file changed this session: (absolute path, before or None if it was new, now or None if deleted).
     pub fn changes(&self) -> Vec<(String, Option<String>, Option<String>)> {
         self.original.iter().map(|(p, b)| (p.clone(), b.as_str().map(String::from), std::fs::read_to_string(p).ok()))
@@ -212,6 +248,42 @@ mod rewind_tests {
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "a1");
         assert!(!b.exists());
         assert_eq!(Checkpoints::new(d.join("ck")).turns().len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn clone_until_copies_prefix_and_leaves_source_intact() {
+        let d = std::env::temp_dir().join(format!("qh-clone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::create_dir_all(&d);
+        let (a, b, c_file) = (d.join("a.txt"), d.join("b.txt"), d.join("c.txt"));
+        std::fs::write(&a, "a0").unwrap();
+        let w = |ck: &mut Checkpoints, f: &Path, text: &str, turn| {
+            ck.snapshot("write_file", &serde_json::json!({"path": f.to_string_lossy()}), &d, turn, &format!("turn {turn}"));
+            std::fs::write(f, text).unwrap();
+        };
+        let mut src = Checkpoints::new(d.join("src"));
+        w(&mut src, &a, "a1", 0);
+        w(&mut src, &b, "b1", 1);
+        w(&mut src, &a, "a2", 2);
+        w(&mut src, &c_file, "c2", 2);
+        let ka = std::path::absolute(&a).unwrap().to_string_lossy().to_string();
+        let kb = std::path::absolute(&b).unwrap().to_string_lossy().to_string();
+        let kc = std::path::absolute(&c_file).unwrap().to_string_lossy().to_string();
+        assert_eq!(src.files_since(2), vec![ka.clone(), kc.clone()]);
+        assert_eq!(src.files_since(1), vec![kb.clone(), ka.clone(), kc.clone()]);
+        assert!(src.files_since(3).is_empty());
+
+        let dst = src.clone_until(1, &d.join("dst"));
+        assert_eq!(dst.turns().iter().map(|x| x.0).collect::<Vec<_>>(), vec![0, 1]);
+        // reloaded from disk matches, and does not include turn 2's c.txt
+        let reloaded = Checkpoints::new(d.join("dst"));
+        assert_eq!(reloaded.turns().iter().map(|x| x.0).collect::<Vec<_>>(), vec![0, 1]);
+        assert!(!reloaded.changes().iter().any(|(p, _, _)| p == &kc));
+        assert!(reloaded.changes().iter().any(|(p, _, _)| p == &ka));
+        // source is untouched in memory and on disk
+        assert_eq!(src.turns().iter().map(|x| x.0).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(Checkpoints::new(d.join("src")).turns().iter().map(|x| x.0).collect::<Vec<_>>(), vec![0, 1, 2]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

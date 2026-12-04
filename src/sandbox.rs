@@ -295,7 +295,7 @@ fn qh_own(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     // a folder holding the whole project (QH_STATE_DIR=., QH_CONFIG=~/qh.toml) would leave every
     // protected path out: only one inside the project is set aside
     let own = [qh.clone(), canon(&crate::config::state_dir())].into_iter().filter(|o| !under(&r, o)).collect();
-    let steer = ["skills", "commands", "QH.md"].iter().map(|x| qh.join(x)).filter(|x| under(x, &r)).collect();
+    let steer = ["skills", "commands", "agents", "QH.md"].iter().map(|x| qh.join(x)).filter(|x| under(x, &r)).collect();
     (own, steer)
 }
 

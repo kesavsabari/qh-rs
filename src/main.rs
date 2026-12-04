@@ -1,4 +1,5 @@
 mod activity;
+mod agents;
 mod backend;
 mod budget;
 mod bg;
@@ -55,7 +56,7 @@ use hub::{lock, Event, Hub};
 use std::io::Write;
 use std::path::PathBuf;
 
-const USAGE: &str = "qh [--resume [id|latest]] [--profile coding|general|all] [--model NAME|provider:MODEL] [--think] [--mode ask|auto-edit|auto|plan]
+const USAGE: &str = "qh [--resume [id|latest]] [--profile coding|general|all] [--agent NAME] [--model NAME|provider:MODEL] [--think] [--mode ask|auto-edit|auto|plan]
 qh setup                connect a model (local Ollama or a cloud API key)
 qh team create [user…]  share this project on GitHub and invite friends · qh join owner/repo [code]
 qh docs                 open the guide in your browser
@@ -72,6 +73,7 @@ qh -p \"prompt\" [-p \"next turn\" ...] [-y] [--json] [--max-turns N] [--ctx N] 
 struct Args {
     resume: Option<String>,
     profile: Option<String>,
+    agent: Option<String>,
     model: Option<String>,
     think: bool,
     print: Vec<String>,
@@ -85,12 +87,19 @@ struct Args {
 }
 
 fn parse() -> Args {
-    let mut a = Args { resume: None, profile: None, model: None, think: false, print: vec![], yes: false, ctx: None, stats: None, mode: None, json: false, max_turns: None, serve: false };
+    let mut a = Args { resume: None, profile: None, agent: None, model: None, think: false, print: vec![], yes: false, ctx: None, stats: None, mode: None, json: false, max_turns: None, serve: false };
     let mut it = std::env::args().skip(1).peekable();
     while let Some(x) = it.next() {
         match x.as_str() {
             "--resume" | "-r" => a.resume = Some(it.next_if(|v| !v.starts_with('-')).unwrap_or_else(|| "latest".into())),
             "--profile" => a.profile = it.next(),
+            "--agent" => match it.next() {
+                Some(n) if !n.is_empty() => a.agent = Some(n),
+                _ => {
+                    eprintln!("--agent needs an agent name");
+                    std::process::exit(2);
+                }
+            },
             "--model" | "-m" => {
                 a.model = it.next();
                 if let Some(e) = a.model.as_deref().and_then(crate::providers::bare_provider) {
@@ -252,6 +261,22 @@ fn main() {
         eprintln!("--json and --max-turns work with -p \"prompt\"");
         std::process::exit(jsonl::BAD_USAGE);
     }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| config::home());
+    let chosen_agent = match &args.agent {
+        Some(name) => match agents::get(&cwd, name) {
+            Some(a) => Some(a),
+            None => {
+                let known: Vec<String> = agents::find(&cwd).into_iter().map(|a| a.name).collect();
+                if known.is_empty() {
+                    eprintln!("qh: no agent {name} (add <name>.md to .qh/agents/ or ~/.config/qh/agents/)");
+                } else {
+                    eprintln!("qh: no agent {name}. Known: {}", known.join(", "));
+                }
+                std::process::exit(jsonl::BAD_USAGE);
+            }
+        },
+        None => None,
+    };
     if args.print.is_empty() && std::io::IsTerminal::is_terminal(&std::io::stdin())
         && (setup::needed() || setup::no_model(&config::load())) {
         providers::init(&config::load());
@@ -264,9 +289,19 @@ fn main() {
     }
     let mut cfg = config::load();
     providers::init(&cfg);
-    // no ctx in config: size the window to what the GPU can hold
-    if !cfg.ctx_set {
-        if let Some(d) = tier::detect(&cfg.host, &cfg.model) {
+    let (init_prov, init_model) = if let Some(m) = &args.model {
+        providers::parse_model(m)
+    } else if let Some(m) = chosen_agent.as_ref().and_then(|a| a.model.as_deref()) {
+        providers::parse_model(m)
+    } else {
+        hub::resolve_default_model(&cfg, &cwd)
+    };
+    let is_local_ollama = providers::resolve(&init_prov)
+        .is_some_and(|p| p.local && p.kind == providers::Kind::Ollama)
+        && !backend::is_cloud(&init_model);
+    // no ctx in config: size the window to what the GPU can hold (local Ollama only)
+    if !cfg.ctx_set && is_local_ollama {
+        if let Some(d) = tier::detect(&cfg.host, &init_model) {
             (cfg.ctx, cfg.compact_at) = (d.ctx, d.ctx * 88 / 100);
         }
     }
@@ -299,6 +334,12 @@ fn main() {
         if let Err(e) = hub.add("main", args.profile.as_deref(), "", "", session, args.think, None) {
             eprintln!("{e}");
             std::process::exit(1);
+        }
+    }
+    if let Some(a) = &chosen_agent {
+        let target = hub.get("main").or_else(|| hub.names().first().and_then(|n| hub.get(n)));
+        if let Some(m) = target {
+            hub.apply_agent(&m, a);
         }
     }
     if let Some(model) = &args.model {
@@ -353,12 +394,38 @@ fn killed_tui() {
     ratatui::restore();
 }
 
+/// When a non-local provider has no saved key / sign-in, return a clear error naming `qh login`.
+fn missing_key_error(provider: &str, model: &str) -> Option<String> {
+    let p = providers::resolve(provider)?;
+    if p.local || !p.key.is_empty() {
+        return None;
+    }
+    let shown = providers::display(provider, model);
+    if p.kind == providers::Kind::ChatGPT {
+        Some(format!("error: {shown} needs ChatGPT sign-in: run `qh login {}`", p.name))
+    } else {
+        Some(format!("error: no API key for {} (needed by {shown}): run `qh login {}`", p.name, p.name))
+    }
+}
+
 /// Run each prompt as a turn of "main", printing replies to stdout and tool
 /// calls to stderr (or, with --json, every event as a JSON line on stdout).
 fn headless(hub: &std::sync::Arc<Hub>, prompts: &[String], rx: std::sync::mpsc::Receiver<ui::Ui>, o: &Headless) -> i32 {
     let main = hub.names()[0].clone();
     let Some(m) = hub.get(&main) else { return jsonl::AGENT_ERROR };
     let mut out = std::io::stdout();
+    {
+        let set = lock(&m.set);
+        if let Some(msg) = missing_key_error(&set.provider, &set.model) {
+            if o.json {
+                jsonl::write(&mut out, &serde_json::json!({"type": "error", "message": msg}));
+                jsonl::write(&mut out, &serde_json::json!({"type": "done", "ok": false, "code": jsonl::AGENT_ERROR, "answer": ""}));
+            } else {
+                eprintln!("{msg}");
+            }
+            return jsonl::AGENT_ERROR;
+        }
+    }
     let (mut code, mut calls, mut compacts, mut peak) = (jsonl::OK, 0, 0, 0);
     let mut denied = false;
     let mut last_call = None;
@@ -510,4 +577,62 @@ fn tool_once(args: &[String]) -> i32 {
     }
     bg::kill_all();
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Guard(PathBuf, Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(v) => std::env::set_var("QH_STATE_DIR", v),
+                None => std::env::remove_var("QH_STATE_DIR"),
+            }
+            match &self.2 {
+                Some(v) => std::env::set_var("QH_CONFIG", v),
+                None => std::env::remove_var("QH_CONFIG"),
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn headless_missing_provider_key_reports_qh_login_and_exits_1() {
+        let _env = lock(&hub::tests::ENV);
+        let root = std::env::temp_dir().join(format!("qh-main-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = Guard(root.clone(), std::env::var_os("QH_STATE_DIR"), std::env::var_os("QH_CONFIG"));
+        std::env::set_var("QH_STATE_DIR", root.join("state"));
+        std::env::set_var("QH_CONFIG", root.join("cfg/config.toml"));
+
+        let mut cfg = config::load_defaults();
+        let no_key: toml::Table = "base_url = \"https://example.test/v1\"\nlocal = false\n".parse().unwrap();
+        cfg.providers.push(("testcloud".into(), no_key));
+        providers::init(&cfg);
+
+        assert!(missing_key_error("", "qwen3.5:9b").is_none());
+        let err = missing_key_error("testcloud", "m1").expect("expected missing key error");
+        assert!(err.contains("testcloud") && err.contains("qh login testcloud"), "{err}");
+        let chatgpt_err = missing_key_error("chatgpt", "gpt-5").expect("expected chatgpt sign-in error");
+        assert!(chatgpt_err.contains("qh login chatgpt"), "{chatgpt_err}");
+
+        let (tx, rx) = ui::channel_pair();
+        let hub = Hub::new(cfg.clone(), Some("hk1".into()), ui::emitter(tx), false);
+        let m = hub.add("main", None, "", "", None, false, Some(root.clone())).unwrap();
+        {
+            let mut s = lock(&m.set);
+            (s.provider, s.model) = ("testcloud".into(), "m1".into());
+        }
+        let code = headless(&hub, &["hi".into()], rx, &Headless { stats: None, json: false, max_turns: None });
+        assert_eq!(code, jsonl::AGENT_ERROR);
+
+        // once a key is present, missing_key_error clears
+        let with_key: toml::Table = "base_url = \"https://example.test/v1\"\nlocal = false\napi_key = \"secret\"\n".parse().unwrap();
+        cfg.providers = vec![("testcloud".into(), with_key)];
+        providers::init(&cfg);
+        assert!(missing_key_error("testcloud", "m1").is_none());
+    }
 }

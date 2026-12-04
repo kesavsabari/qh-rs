@@ -67,6 +67,7 @@ pub struct Settings {
     pub profile: String,
     pub allow: Vec<String>,
     pub tools: Vec<Value>,
+    pub agent: Option<String>,
 }
 
 pub struct Turn {
@@ -224,13 +225,18 @@ impl Hub {
         })
     }
 
-/// The model new sessions start on: `/model default`, kept across runs.
+    /// The model new sessions start on: `/model default`, kept across runs.
     pub fn default_model(&self) -> (String, String) {
         let saved = std::fs::read_to_string(state_dir().join("default_model")).unwrap_or_default();
         match saved.trim() {
-            "" => (self.cfg.default_provider.clone(), self.cfg.model.clone()),
+            "" => cfg_model(&self.cfg),
             id => crate::providers::parse_model(id),
         }
+    }
+
+    /// The model a session in `cwd` starts on: this project's saved model, else the global default.
+    pub fn default_model_for(&self, cwd: &Path) -> (String, String) {
+        project_model(cwd).unwrap_or_else(|| self.default_model())
     }
 
     pub fn set_default_model(&self, provider: &str, model: &str) {
@@ -352,8 +358,11 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
     pub fn set_role(&self, m: &Member, role: &str) {
         *lock(&m.purpose) = role.to_string();
         m.named.store(false, Relaxed);
-        let profile = lock(&m.set).profile.clone();
-        let sys = self.system_msg(&m.name, &profile, role, &m.cwd());
+        let (profile, agent) = { let s = lock(&m.set); (s.profile.clone(), s.agent.clone()) };
+        let mut sys = self.system_msg(&m.name, &profile, role, &m.cwd());
+        if let Some(a) = agent.as_deref().and_then(|n| crate::agents::get(&m.cwd(), n)) {
+            sys += &agent_prompt(&a);
+        }
         let mut msgs = lock(&m.msgs);
         if let Some(first) = msgs.first_mut() {
             first["content"] = sys.into();
@@ -396,7 +405,7 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
         let path = path.unwrap_or_else(session::new_path);
         let cwd = cwd.filter(|c| c.is_dir()).unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| crate::config::home()));
         let sys = json!({"role": "system", "content": self.system_msg(name, &profile, purpose, &cwd)});
-        let default = self.default_model();
+        let default = self.default_model_for(&cwd);
         if msgs.first().is_some_and(|m| role(m) == "system") {
             msgs[0] = sys;
         } else {
@@ -413,6 +422,7 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
                 effort: String::new(),
                 think, model: default.1, provider: default.0, tools: self.tools_for(&profile, !spawner.is_empty()), profile,
                 allow: self.cfg.allow.clone(),
+                agent: None,
             }),
             turn: Mutex::new(new_turn(&path)),
             status: Mutex::new("idle"),
@@ -429,15 +439,71 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
         Ok(m)
     }
 
+    /// Apply a custom agent: append its prompt, restrict its tools (if set), and set its model
+    /// (if set). Unknown tool names are ignored with a one-line warning (also emitted as a Notice).
+    pub fn apply_agent(&self, m: &Member, a: &crate::agents::Agent) -> Option<String> {
+        let mut warn = None;
+        {
+            let mut s = lock(&m.set);
+            s.agent = Some(a.name.clone());
+            if let Some(wanted) = &a.tools {
+                if wanted.len() == 1 && tools::PROFILES.contains(&wanted[0].as_str()) {
+                    s.profile = wanted[0].clone();
+                    s.tools = self.tools_for(&s.profile, !m.spawner.is_empty());
+                } else {
+                    let pool = self.tools_for("all", !m.spawner.is_empty());
+                    let mut kept: Vec<Value> = vec![];
+                    let mut unknown: Vec<String> = vec![];
+                    for name in wanted {
+                        if let Some(t) = pool.iter().find(|t| t["function"]["name"].as_str() == Some(name.as_str())) {
+                            if !kept.iter().any(|k| k["function"]["name"].as_str() == Some(name.as_str())) {
+                                kept.push(t.clone());
+                            }
+                        } else if !unknown.contains(name) {
+                            unknown.push(name.clone());
+                        }
+                    }
+                    s.tools = kept;
+                    if !unknown.is_empty() {
+                        warn = Some(format!("warning: agent {} ignored unknown tool{}: {}",
+                            a.name, if unknown.len() == 1 { "" } else { "s" }, unknown.join(", ")));
+                    }
+                }
+            }
+            if let Some(model) = &a.model {
+                (s.provider, s.model) = crate::providers::parse_model(model);
+            }
+        }
+        let extra = agent_prompt(a);
+        if !extra.is_empty() {
+            let mut msgs = lock(&m.msgs);
+            if let Some(first) = msgs.first_mut().filter(|x| role(x) == "system") {
+                let updated = format!("{}{extra}", content(first));
+                first["content"] = updated.into();
+            }
+            m.touched(&msgs);
+        }
+        if let Some(w) = &warn {
+            self.emit(&m.name, Event::Notice(w.clone()));
+        }
+        self.save();
+        warn
+    }
+
     /// Fresh session for a member (/clear, /profile): new transcript, same name.
     pub fn reset(&self, m: &Member, profile: Option<&str>) {
         let path = session::new_path();
         let mut set = lock(&m.set);
         if let Some(p) = profile {
             set.profile = p.into();
+            set.agent = None;
             set.tools = self.tools_for(p, !m.spawner.is_empty());
         }
-        let msgs = vec![json!({"role": "system", "content": self.system_msg(&m.name, &set.profile, &Self::prompt_role(m), &m.cwd())})];
+        let mut sys = self.system_msg(&m.name, &set.profile, &Self::prompt_role(m), &m.cwd());
+        if let Some(a) = set.agent.as_deref().and_then(|n| crate::agents::get(&m.cwd(), n)) {
+            sys += &agent_prompt(&a);
+        }
+        let msgs = vec![json!({"role": "system", "content": sys})];
         m.touched(&msgs);
         *lock(&m.msgs) = msgs;
         *lock(&m.turn) = new_turn(&path);
@@ -463,10 +529,18 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
     }
 
     pub fn save(&self) {
-        let ms: Vec<Value> = lock(&self.members).iter().map(|m| json!({
-            "name": m.name, "profile": lock(&m.set).profile, "purpose": *lock(&m.purpose), "named": m.named.load(Relaxed), "spawner": m.spawner,
-            "session": lock(&m.session).display().to_string(), "cwd": m.cwd().display().to_string(),
-            "root": m.root.display().to_string(), "model": lock(&m.set).model.clone(), "provider": lock(&m.set).provider.clone()})).collect();
+        let ms: Vec<Value> = lock(&self.members).iter().map(|m| {
+            let s = lock(&m.set);
+            let mut v = json!({
+                "name": m.name, "profile": s.profile, "purpose": *lock(&m.purpose), "named": m.named.load(Relaxed), "spawner": m.spawner,
+                "session": lock(&m.session).display().to_string(), "cwd": m.cwd().display().to_string(),
+                "root": m.root.display().to_string(), "model": s.model, "provider": s.provider
+            });
+            if let Some(ag) = &s.agent {
+                v["agent"] = json!(ag);
+            }
+            v
+        }).collect();
         let _ = std::fs::create_dir_all(hubs_dir());
         let _ = std::fs::write(hubs_dir().join(format!("{}.json", self.id)),
                                serde_json::to_string_pretty(&json!({"members": ms})).unwrap_or_default());
@@ -498,6 +572,14 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
                 if named {
                     *lock(&m.purpose) = g("purpose");
                     m.named.store(true, Relaxed);
+                }
+                let ag = g("agent");
+                if !ag.is_empty() {
+                    if let Some(a) = crate::agents::get(&m.cwd(), &ag) {
+                        self.apply_agent(&m, &a);
+                    } else {
+                        lock(&m.set).agent = Some(ag);
+                    }
                 }
                 let mut s = lock(&m.set);
                 if !g("model").is_empty() {
@@ -1093,14 +1175,34 @@ Use tell_team (to=\"{login}\") to hand them work, or ask_team to ask them someth
                     return format!("error: session {name} exists; use send_message");
                 }
                 let profile = Some(s("profile")).filter(|p| !p.is_empty());
+                let agent_name = Some(s("agent")).filter(|x| !x.is_empty());
                 let purpose: String = task.chars().take(80).collect();
                 let cwd = me.cwd();
+                let agent = match &agent_name {
+                    Some(an) => match crate::agents::get(&cwd, an) {
+                        Some(a) => Some(a),
+                        None => {
+                            let known: Vec<String> = crate::agents::find(&cwd).into_iter().map(|a| a.name).collect();
+                            return if known.is_empty() {
+                                format!("error: no agent {an} (none defined in .qh/agents/ or ~/.config/qh/agents/)")
+                            } else {
+                                format!("error: no agent {an}. Known: {}", known.join(", "))
+                            };
+                        }
+                    },
+                    None => None,
+                };
                 match self.add(&name, profile.as_deref(), &purpose, &me.name, None, false, Some(cwd.clone())) {
                     Ok(w) => {
-                        // a worker runs on its parent's model and provider
+                        // a worker runs on its parent's model and provider unless the custom agent sets one
                         let (model, provider) = { let s = lock(&me.set); (s.model.clone(), s.provider.clone()) };
-                        let mut s = lock(&w.set);
-                        (s.model, s.provider) = (model, provider);
+                        {
+                            let mut s = lock(&w.set);
+                            (s.model, s.provider) = (model, provider);
+                        }
+                        if let Some(a) = &agent {
+                            self.apply_agent(&w, a);
+                        }
                     }
                     Err(e) => return format!("error: {e}"),
                 }
@@ -1205,8 +1307,8 @@ fn hub_schemas() -> Vec<Value> {
                &[("to", "string"), ("text", "string")], &["to", "text"]),
         schema("ask", "Ask another session a question and wait for its answer.",
                &[("to", "string"), ("question", "string")], &["to", "question"]),
-        schema("spawn", "Start a worker session on a task; its result comes back to you.",
-               &[("name", "string"), ("task", "string"), ("profile", "string")], &["name", "task"]),
+        schema("spawn", "Start a worker session on a task; its result comes back to you. Pass agent to run a custom agent.",
+               &[("name", "string"), ("task", "string"), ("profile", "string"), ("agent", "string")], &["name", "task"]),
         schema("ask_team", "Ask a teammate (another person on this team project, with their own agent and their own git clone \
 on their own machine) about code they own or are changing: a function's shape, an API, what they're about to change. Name the \
 file or function in the question and it goes to whoever is changing or using it. First call: their fact sheet (cheap). deep=true: \
@@ -1234,6 +1336,87 @@ the project are refused. path is relative to the project root. Lines are numbere
 (git status on their machine), and their branch: a cheap way to find what to read with read_team_file. to = their login.",
                &[("to", "string")], &["to"]),
     ]
+}
+
+fn agent_prompt(a: &crate::agents::Agent) -> String {
+    if a.prompt.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nAgent instructions ({}):\n{}", a.name, a.prompt)
+    }
+}
+
+/// Parse `cfg.model` via `providers::parse_model`, keeping `cfg.default_provider` when set.
+pub fn cfg_model(cfg: &Config) -> (String, String) {
+    let (p, m) = crate::providers::parse_model(cfg.model.trim());
+    if p.is_empty() && !cfg.default_provider.is_empty() && cfg.default_provider != "ollama" {
+        (cfg.default_provider.clone(), m)
+    } else {
+        (p, m)
+    }
+}
+
+/// The model a new session in `cwd` starts on: project model, else global default_model, else config.
+pub fn resolve_default_model(cfg: &Config, cwd: &Path) -> (String, String) {
+    if let Some(pm) = project_model(cwd) {
+        return pm;
+    }
+    let saved = std::fs::read_to_string(state_dir().join("default_model")).unwrap_or_default();
+    match saved.trim() {
+        "" => cfg_model(cfg),
+        id => crate::providers::parse_model(id),
+    }
+}
+
+fn project_key(cwd: &Path) -> String {
+    if cwd.as_os_str().is_empty() {
+        return String::new();
+    }
+    let c = crate::sandbox::canon(cwd);
+    let root = crate::sandbox::canon(&crate::teamview::project_root(&c));
+    let s = root.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+fn project_models_path() -> PathBuf {
+    state_dir().join("project_models.json")
+}
+
+fn read_project_models() -> serde_json::Map<String, Value> {
+    std::fs::read_to_string(project_models_path()).ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// The model last picked in `cwd`'s project, from `<state_dir>/project_models.json`.
+pub fn project_model(cwd: &Path) -> Option<(String, String)> {
+    let key = project_key(cwd);
+    if key.is_empty() {
+        return None;
+    }
+    let map = read_project_models();
+    let id = map.get(&key)?.as_str()?.trim();
+    (!id.is_empty()).then(|| crate::providers::parse_model(id))
+}
+
+/// Save the model for `cwd`'s project in `<state_dir>/project_models.json`.
+pub fn set_project_model(cwd: &Path, provider: &str, model: &str) {
+    let key = project_key(cwd);
+    if key.is_empty() || model.trim().is_empty() {
+        return;
+    }
+    let mut map = read_project_models();
+    map.insert(key, json!(crate::providers::display(provider, model)));
+    let _ = std::fs::create_dir_all(state_dir());
+    let path = project_models_path();
+    let tmp = state_dir().join(format!("project_models.{}.tmp", std::process::id()));
+    let body = serde_json::to_string_pretty(&Value::Object(map)).unwrap_or_default();
+    if std::fs::write(&tmp, &body).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+        return;
+    }
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::write(&path, &body);
 }
 
 /// Models picked with /model, newest first (at most 5), kept across runs.
@@ -1641,5 +1824,202 @@ marker exists: {}; output: {out}", marker.exists());
         assert!(lock(&m.ctl).inbox.is_empty());
         assert_eq!(session::load(&lock(&m.session)).last().unwrap(), &msg3);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct EnvGuard {
+        root: PathBuf,
+        prev_state: Option<std::ffi::OsString>,
+        prev_cfg: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("qh-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let prev_state = std::env::var_os("QH_STATE_DIR");
+            let prev_cfg = std::env::var_os("QH_CONFIG");
+            std::env::set_var("QH_STATE_DIR", root.join("state"));
+            std::env::set_var("QH_CONFIG", root.join("cfg/config.toml"));
+            Self { root, prev_state, prev_cfg }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev_state {
+                Some(v) => std::env::set_var("QH_STATE_DIR", v),
+                None => std::env::remove_var("QH_STATE_DIR"),
+            }
+            match &self.prev_cfg {
+                Some(v) => std::env::set_var("QH_CONFIG", v),
+                None => std::env::remove_var("QH_CONFIG"),
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn apply_agent_restricts_tools_sets_model_prompt_warns_and_survives_restore() {
+        let _env = lock(&ENV);
+        let g = EnvGuard::new("agent-apply");
+        let proj = g.root.join("proj");
+        std::fs::create_dir_all(proj.join(".qh/agents")).unwrap();
+        std::fs::write(
+            proj.join(".qh/agents/reviewer.md"),
+            "---\nname: reviewer\ndescription: Check diffs\nmodel: openai:gpt-5\ntools: read_file, grep, no_such_tool\n---\nReview strictly.\n",
+        ).unwrap();
+        let cfg = crate::config::load_defaults();
+        crate::providers::init(&cfg);
+        let notices = Arc::new(Mutex::new(vec![]));
+        let seen = notices.clone();
+        let hub = Hub::new(cfg.clone(), Some("ag1".into()), Box::new(move |_, ev| {
+            if let Event::Notice(n) = ev {
+                lock(&seen).push(n);
+            }
+        }), false);
+        let m = hub.add("main", None, "", "", None, false, Some(proj.clone())).unwrap();
+        let ag = crate::agents::get(&proj, "reviewer").unwrap();
+        let warn = hub.apply_agent(&m, &ag);
+        assert!(warn.as_deref().is_some_and(|w| w.contains("no_such_tool")), "{warn:?}");
+        assert!(lock(&notices).iter().any(|n| n.contains("no_such_tool")));
+        let tool_names = |m: &Member| -> Vec<String> {
+            lock(&m.set).tools.iter().filter_map(|t| t["function"]["name"].as_str().map(String::from)).collect()
+        };
+        assert_eq!(tool_names(&m), vec!["read_file", "grep"]);
+        {
+            let s = lock(&m.set);
+            assert_eq!((s.provider.as_str(), s.model.as_str(), s.agent.as_deref()), ("openai", "gpt-5", Some("reviewer")));
+        }
+        assert!(lock(&m.msgs)[0]["content"].as_str().unwrap_or("").contains("Review strictly."));
+
+        // survives save/restore
+        hub.save();
+        let hub2 = Hub::new(cfg.clone(), Some("ag2".into()), Box::new(|_, _| {}), false);
+        hub2.restore(&hubs_dir().join("ag1.json"));
+        let m2 = hub2.get("main").unwrap();
+        assert_eq!(tool_names(&m2), vec!["read_file", "grep"]);
+        {
+            let s = lock(&m2.set);
+            assert_eq!((s.provider.as_str(), s.model.as_str(), s.agent.as_deref()), ("openai", "gpt-5", Some("reviewer")));
+        }
+        assert!(lock(&m2.msgs)[0]["content"].as_str().unwrap_or("").contains("Review strictly."));
+
+        // profile name in tools selects that built-in profile without warnings
+        let prof_agent = crate::agents::Agent {
+            name: "web".into(), description: String::new(), model: None,
+            tools: Some(vec!["general".into()]), prompt: "Web helper.".into(), path: proj.join("web.md"),
+        };
+        let m3 = hub2.add("web", None, "", "", None, false, Some(proj.clone())).unwrap();
+        assert!(hub2.apply_agent(&m3, &prof_agent).is_none());
+        assert_eq!(lock(&m3.set).profile, "general");
+        let names3 = tool_names(&m3);
+        assert!(names3.contains(&"web_fetch".to_string()) && !names3.contains(&"write_file".to_string()), "{names3:?}");
+    }
+
+    #[test]
+    fn spawn_with_agent_applies_agent_and_rejects_unknown() {
+        let _env = lock(&ENV);
+        let g = EnvGuard::new("agent-spawn");
+        let proj = g.root.join("proj");
+        std::fs::create_dir_all(proj.join(".qh/agents")).unwrap();
+        std::fs::write(
+            proj.join(".qh/agents/reviewer.md"),
+            "---\nmodel: anthropic:claude-sonnet-4-5\ntools: read_file, grep\n---\nAudit diffs.\n",
+        ).unwrap();
+        std::fs::write(
+            proj.join(".qh/agents/inherit.md"),
+            "---\ntools: read_file\n---\nInherit parent model.\n",
+        ).unwrap();
+        let cfg = crate::config::load_defaults();
+        crate::providers::init(&cfg);
+        let hub = Hub::new(cfg, Some("sp1".into()), Box::new(|_, _| {}), false);
+        hub.paused.store(true, Relaxed); // keep spawned turns held so no model HTTP runs
+        let main = hub.add("main", None, "", "", None, false, Some(proj.clone())).unwrap();
+        {
+            let mut s = lock(&main.set);
+            (s.provider, s.model) = ("openai".into(), "gpt-5".into());
+        }
+
+        let err = hub.tool(&main, "spawn", &json!({"name": "bad", "task": "check", "agent": "missing"}));
+        assert!(err.starts_with("error: no agent missing") && err.contains("reviewer"), "{err}");
+        assert!(hub.get("bad").is_none());
+
+        let ok = hub.tool(&main, "spawn", &json!({"name": "rev", "task": "check diff", "agent": "reviewer"}));
+        assert!(ok.starts_with("spawned rev"), "{ok}");
+        let rev = hub.get("rev").unwrap();
+        let names: Vec<String> = lock(&rev.set).tools.iter().filter_map(|t| t["function"]["name"].as_str().map(String::from)).collect();
+        assert_eq!(names, vec!["read_file", "grep"]);
+        {
+            let s = lock(&rev.set);
+            assert_eq!((s.provider.as_str(), s.model.as_str(), s.agent.as_deref()), ("anthropic", "claude-sonnet-4-5", Some("reviewer")));
+        }
+        assert!(lock(&rev.msgs)[0]["content"].as_str().unwrap_or("").contains("Audit diffs."));
+
+        // agent with no model inherits parent's model
+        let ok2 = hub.tool(&main, "spawn", &json!({"name": "inh", "task": "read", "agent": "inherit"}));
+        assert!(ok2.starts_with("spawned inh"), "{ok2}");
+        let inh = hub.get("inh").unwrap();
+        {
+            let s = lock(&inh.set);
+            assert_eq!((s.provider.as_str(), s.model.as_str(), s.agent.as_deref()), ("openai", "gpt-5", Some("inherit")));
+        }
+    }
+
+    #[test]
+    fn project_models_persist_per_project_inherit_in_subdirs_and_parse_cfg() {
+        let _env = lock(&ENV);
+        let g = EnvGuard::new("proj-models");
+        let (a, a_sub, b, c) = (g.root.join("proj-a"), g.root.join("proj-a/src/sub"), g.root.join("proj-b"), g.root.join("proj-c"));
+        std::fs::create_dir_all(a.join(".git")).unwrap();
+        std::fs::create_dir_all(&a_sub).unwrap();
+        std::fs::create_dir_all(b.join(".git")).unwrap();
+        std::fs::create_dir_all(c.join(".git")).unwrap();
+        let cfg = crate::config::load_defaults();
+        crate::providers::init(&cfg);
+
+        set_project_model(&a, "openai", "gpt-5");
+        set_project_model(&b, "anthropic", "claude-sonnet-4-5");
+        assert_eq!(project_model(&a), Some(("openai".into(), "gpt-5".into())));
+        assert_eq!(project_model(&a_sub), Some(("openai".into(), "gpt-5".into())));
+        assert_eq!(project_model(&b), Some(("anthropic".into(), "claude-sonnet-4-5".into())));
+        assert_eq!(project_model(&c), None);
+
+        let hub_a = Hub::new(cfg.clone(), Some("pa".into()), Box::new(|_, _| {}), false);
+        let ma = hub_a.add("main", None, "", "", None, false, Some(a_sub.clone())).unwrap();
+        {
+            let s = lock(&ma.set);
+            assert_eq!((s.provider.as_str(), s.model.as_str()), ("openai", "gpt-5"));
+        }
+
+        let hub_b = Hub::new(cfg.clone(), Some("pb".into()), Box::new(|_, _| {}), false);
+        let mb = hub_b.add("main", None, "", "", None, false, Some(b.clone())).unwrap();
+        {
+            let s = lock(&mb.set);
+            assert_eq!((s.provider.as_str(), s.model.as_str()), ("anthropic", "claude-sonnet-4-5"));
+        }
+
+        // global default applies to projects without their own entry, without overriding project A
+        hub_b.set_default_model("groq", "llama-3.3-70b-versatile");
+        assert_eq!(hub_b.default_model_for(&c), ("groq".into(), "llama-3.3-70b-versatile".into()));
+        assert_eq!(hub_b.default_model_for(&a), ("openai".into(), "gpt-5".into()));
+
+        // isolated QH_STATE_DIR does not fall back to previous state or state_base
+        std::env::set_var("QH_STATE_DIR", g.root.join("isolated-state"));
+        assert_eq!(project_model(&a), None);
+
+        // cfg.model with provider prefix parses cleanly
+        let mut cfg_cloud = cfg.clone();
+        cfg_cloud.model = "openai:gpt-5".into();
+        assert_eq!(cfg_model(&cfg_cloud), ("openai".into(), "gpt-5".into()));
+        assert_eq!(resolve_default_model(&cfg_cloud, &a), ("openai".into(), "gpt-5".into()));
+        let hub_c = Hub::new(cfg_cloud, Some("pc".into()), Box::new(|_, _| {}), false);
+        assert_eq!(hub_c.default_model_for(&a), ("openai".into(), "gpt-5".into()));
+
+        // cfg.default_provider respected when cfg.model has no prefix
+        let mut cfg_dp = cfg;
+        cfg_dp.default_provider = "anthropic".into();
+        cfg_dp.model = "claude-sonnet-4-5".into();
+        assert_eq!(cfg_model(&cfg_dp), ("anthropic".into(), "claude-sonnet-4-5".into()));
     }
 }

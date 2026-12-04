@@ -552,9 +552,14 @@ fn command(hub: &Arc<Hub>, st: &Arc<State>, v: &Value) -> Option<String> {
             let Some(m) = hub.get(tab) else { return Some(format!("no tab {tab}")) };
             let id = v["model"].as_str().unwrap_or("");
             if let Some(e) = crate::providers::bare_provider(id) { return Some(e) }
-            let mut s = lock(&m.set);
-            (s.provider, s.model) = crate::providers::parse_model(id);
-            drop(s);
+            let (p, mo) = crate::providers::parse_model(id);
+            {
+                let mut s = lock(&m.set);
+                (s.provider, s.model) = (p.clone(), mo.clone());
+            }
+            hub.used_model(&p, &mo);
+            crate::hub::set_project_model(&m.root, &p, &mo);
+            hub.save();
             hub.changed();
         }
         "new_tab" => {
@@ -891,5 +896,46 @@ mod tests {
         assert!(connect(&p.with_extension("none")).is_err());
         drop(l);
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn model_command_persists_project_and_default_model_and_saves_hub() {
+        let _env = lock(&crate::hub::tests::ENV);
+        let root = std::env::temp_dir().join(format!("qh-serve-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        let prev_state = std::env::var_os("QH_STATE_DIR");
+        let prev_cfg = std::env::var_os("QH_CONFIG");
+        std::env::set_var("QH_STATE_DIR", root.join("state"));
+        std::env::set_var("QH_CONFIG", root.join("cfg/config.toml"));
+
+        let cfg = crate::config::load_defaults();
+        crate::providers::init(&cfg);
+        let hub = Hub::new(cfg, Some("serve-model".into()), Box::new(|_, _| {}), true);
+        let m = hub.add("main", None, "", "", None, false, Some(proj.clone())).unwrap();
+        let st = Arc::new(State {
+            clients: Mutex::new(vec![]),
+            remote: Mutex::new(crate::ui::Remote::new(hub.clone())),
+            confirms: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(1),
+            team_chan: Mutex::new(None),
+            inline: Mutex::new(HashMap::new()),
+            failed: Mutex::new(HashMap::new()),
+            prev_mode: Mutex::new("auto-edit".into()),
+        });
+        let err = command(&hub, &st, &json!({"type": "model", "tab": "main", "model": "openai:gpt-5"}));
+        let pm = crate::hub::project_model(&m.root);
+        let dm = hub.default_model();
+        let saved = std::fs::read_to_string(crate::config::state_dir().join("hubs/serve-model.json")).unwrap_or_default();
+
+        match prev_state { Some(v) => std::env::set_var("QH_STATE_DIR", v), None => std::env::remove_var("QH_STATE_DIR") }
+        match prev_cfg { Some(v) => std::env::set_var("QH_CONFIG", v), None => std::env::remove_var("QH_CONFIG") }
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(pm, Some(("openai".into(), "gpt-5".into())));
+        assert_eq!(dm, ("openai".into(), "gpt-5".into()));
+        assert!(saved.contains("\"gpt-5\"") && saved.contains("\"openai\""), "{saved}");
     }
 }

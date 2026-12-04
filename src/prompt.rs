@@ -279,6 +279,7 @@ before replying; stating the answer in chat does not count.";
     }
     if lim.browser { // M and up: S windows can't spare the listing
         text += &crate::skills::listing(cwd);
+        text += &crate::agents::listing(cwd);
     }
     if let Ok(notes) = std::fs::read_to_string(cwd.join("NOTES.md")) {
         text += &format!("\n\nProject notes:\n{}", notes.chars().take(lim.notes_chars).collect::<String>());
@@ -367,5 +368,22 @@ mod tests {
         std::fs::write(js.join("tests/app.test.js"), "").unwrap();
         assert!(commands(&js).is_empty());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn system_prompt_lists_custom_agents_in_m_and_up() {
+        let _env = crate::hub::lock(&crate::hub::tests::ENV);
+        let d = std::env::temp_dir().join(format!("qh-prompt-agents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let prev = std::env::var_os("QH_CONFIG");
+        std::fs::create_dir_all(d.join(".qh/agents")).unwrap();
+        std::env::set_var("QH_CONFIG", d.join("cfg/config.toml"));
+        std::fs::write(d.join(".qh/agents/reviewer.md"), "---\ndescription: Check diffs\n---\nBe strict.").unwrap();
+        let m = system("coding", &d, &crate::tier::Limits::for_ctx(32768));
+        let s = system("coding", &d, &crate::tier::Limits::for_ctx(8192));
+        match prev { Some(v) => std::env::set_var("QH_CONFIG", v), None => std::env::remove_var("QH_CONFIG") }
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(m.contains("- reviewer: Check diffs"), "{m}");
+        assert!(!s.contains("- reviewer: Check diffs"), "{s}");
     }
 }

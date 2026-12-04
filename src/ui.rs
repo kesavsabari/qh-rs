@@ -59,13 +59,13 @@ const HELP: &str = "/new <name> [profile]  new session (Ctrl+N: instant, auto-na
 /context [64k|auto]    set this model's context limit, to find its sweet spot
 /btw [question]    side chat on a message; it isn't added to the main chat
 /mode [ask|auto-edit|auto|plan] (Shift+Tab)  /role [text]  /think  /tokens  /compact  /clear  /profile [name]
-/docs (guide in your browser)  /update (newest qh)  /undo  /diff  /ask-other [model] [question]  /allow [pattern]  /sandbox  /tasks [stop <id>]  /sessions  /commands (your own /name prompts)  /mcp (servers)
+/docs (guide in your browser)  /update (newest qh)  /undo  /diff  /ask-other [model] [question]  /allow [pattern]  /sandbox  /tasks [stop <id>]  /sessions  /agents [name|list] (custom agents)  /commands (your own /name prompts)  /mcp (servers)
 Shift+←/→ (or Alt+←/→, Alt+1..9) switch tabs · Shift+↑/↓ or PgUp/PgDn scroll · Option+←/→ a word · Ctrl+O open last tool · Ctrl+R replies only · Ctrl+L log · Esc interrupt · Ctrl+Q quit
 Ctrl+Y  side chat (again: switch focus) · Ctrl+F  keep side chat in main";
 
 
 /// What the `/` autocomplete offers; custom commands are added from .qh/commands.
-const COMMANDS: [(&str, &str); 48] = [
+const COMMANDS: [(&str, &str); 49] = [
     ("/memory", "what qh remembers: list, open, edit, forget"),
     ("/btw", "side chat on a message; it isn't added to the main chat"),
     ("/model", "pick this tab's model"), ("/provider", "connect providers: sign in, keys"),
@@ -80,7 +80,7 @@ const COMMANDS: [(&str, &str); 48] = [
     ("/msg", "message another tab"), ("/sessions", "saved sessions"), ("/allow", "auto-approve rules; /allow localhost:3000 lets the browser open it"), ("/sandbox", "what commands and tools may touch"),
     ("/tasks", "background tasks; /tasks stop <id>"),
     ("/release", "let held messages through"), ("/pause", "hold automatic messaging"), ("/resume", "resume messaging"),
-    ("/mcp", "MCP servers"), ("/team", "your team: start or join; in a team, opens the team room (Ctrl+T)"), ("/relay", "relay server for teammates nothing else reaches"), ("/commands", "your own /commands"), ("/help", "everything"), ("/docs", "open the docs in your browser"), ("/update", "install the newest qh"), ("/project", "switch project (Ctrl+P)"),
+    ("/mcp", "MCP servers"), ("/team", "your team: start or join; in a team, opens the team room (Ctrl+T)"), ("/relay", "relay server for teammates nothing else reaches"), ("/agents", "open a tab with a custom agent"), ("/commands", "your own /commands"), ("/help", "everything"), ("/docs", "open the docs in your browser"), ("/update", "install the newest qh"), ("/project", "switch project (Ctrl+P)"),
     ("/image", "attach an image to your next message (Ctrl+V pastes one)"),
     ("/anyway", "let this tab edit what a teammate is changing"),
     ("/answers", "may teammates' agents ask yours: auto · ask · off"),
@@ -137,6 +137,8 @@ const SUBCOMMANDS: &[(&str, &str)] = &[
     ("/allow <pattern>", "auto-approve matching tool calls, e.g. bash:cargo *"),
     ("/role <text>", "tell this tab what it's for"),
     ("/btw <question>", "side chat on a message; it isn't added to the main chat"),
+    ("/agents <name>", "open a new tab running that custom agent"),
+    ("/agents list", "list discovered custom agents and their files"),
 ];
 
 /// Prompt templates as markdown files; a project's own override the user's global ones.
@@ -1992,6 +1994,7 @@ impl App {
                 }
                 let (p, mo) = { let s = lock(&m.set); (s.provider.clone(), s.model.clone()) };
                 self.hub.used_model(&p, &mo);
+                crate::hub::set_project_model(&m.root, &p, &mo);
                 let (c, _) = self.hub.ctx_for(&m, true);
                 let where_ = if crate::providers::is_local(&p, &mo) { "local GPU, takes turns" } else { "cloud, runs in parallel" };
                 self.note(&a, format!("model {}{note} · {}k context · {where_}", crate::providers::display(&p, &mo), c / 1024));
@@ -2660,6 +2663,71 @@ Type /team create to put it on GitHub (private) and invite friends by their GitH
                     self.picker = Some(picker_g("team", all));
                 }
             },
+            "/agents" => {
+                let cwd = m.cwd();
+                let list = crate::agents::find(&cwd);
+                match arg {
+                    "" => {
+                        if list.is_empty() {
+                            return self.note(&a, "no custom agents: add <name>.md to .qh/agents/ (project) or ~/.config/qh/agents/ \
+(optional frontmatter: name, description, model, tools; body is the prompt)");
+                        }
+                        let all: Vec<(String, String)> = list.iter().map(|ag| {
+                            let mut label = ag.name.clone();
+                            if let Some(mo) = &ag.model {
+                                label += &format!(" [{mo}]");
+                            }
+                            if !ag.description.is_empty() {
+                                label += &format!(" - {}", clip(&ag.description, 60));
+                            }
+                            (ag.name.clone(), label)
+                        }).collect();
+                        self.picker = Some(picker("agents", "/agents", all));
+                    }
+                    "list" => {
+                        if list.is_empty() {
+                            return self.note(&a, "no custom agents: add <name>.md to .qh/agents/ (project) or ~/.config/qh/agents/");
+                        }
+                        let rows: Vec<String> = list.iter().map(|ag| {
+                            let model = ag.model.as_deref().unwrap_or("(default)");
+                            let desc = if ag.description.is_empty() { String::new() } else { format!(" - {}", ag.description) };
+                            format!("{}{desc}  [{model}]  {}", ag.name, ag.path.display())
+                        }).collect();
+                        self.note(&a, rows.join("\n"));
+                    }
+                    name => {
+                        let Some(ag) = list.iter().find(|x| x.name == name).cloned() else {
+                            let known: Vec<&str> = list.iter().map(|x| x.name.as_str()).collect();
+                            return self.err(&a, if known.is_empty() {
+                                format!("no agent {name} (add <name>.md to .qh/agents/ or ~/.config/qh/agents/)")
+                            } else {
+                                format!("no agent {name}. Known: {}", known.join(", "))
+                            });
+                        };
+                        let base: String = ag.name.chars().map(|c| if c.is_whitespace() { '-' } else { c }).collect();
+                        let base = if base.is_empty() { "agent".to_string() } else { base };
+                        let names = self.hub.names();
+                        let tab = std::iter::once(base.clone()).chain((2..).map(|i| format!("{base}-{i}")))
+                            .find(|n| !names.contains(n)).unwrap();
+                        match self.hub.add(&tab, None, "", "", None, false, Some(cwd)) {
+                            Ok(w) => {
+                                self.hub.apply_agent(&w, &ag);
+                                if !self.views.contains_key(&tab) {
+                                    self.load_view(&tab);
+                                }
+                                self.set_active(&tab);
+                                let (p, mo, n_tools) = {
+                                    let s = lock(&w.set);
+                                    (s.provider.clone(), s.model.clone(), s.tools.len())
+                                };
+                                let desc = if ag.description.is_empty() { String::new() } else { format!(" - {}", ag.description) };
+                                self.note(&tab, format!("agent {}{desc} · {} · {n_tools} tools", ag.name, crate::providers::display(&p, &mo)));
+                            }
+                            Err(e) => self.err(&a, e),
+                        }
+                    }
+                }
+            }
             "/commands" => {
                 let list = custom_commands(&m.cwd());
                 self.note(&a, if list.is_empty() {
@@ -4194,5 +4262,84 @@ mod btw_tests {
         app.key(KeyEvent::new(KeyCode::Char('o'), Mods::CONTROL));
         assert!(matches!(&app.views["main"].items[2], Item::Side { open: true, .. }));
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod agent_cmd_tests {
+    use super::*;
+
+    struct Guard(std::path::PathBuf, Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(v) => std::env::set_var("QH_STATE_DIR", v),
+                None => std::env::remove_var("QH_STATE_DIR"),
+            }
+            match &self.2 {
+                Some(v) => std::env::set_var("QH_CONFIG", v),
+                None => std::env::remove_var("QH_CONFIG"),
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn agents_command_picks_lists_and_opens_agent_tab() {
+        let _env = lock(&crate::hub::tests::ENV);
+        let root = std::env::temp_dir().join(format!("qh-ui-agents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let _guard = Guard(root.clone(), std::env::var_os("QH_STATE_DIR"), std::env::var_os("QH_CONFIG"));
+        std::env::set_var("QH_STATE_DIR", root.join("state"));
+        std::env::set_var("QH_CONFIG", root.join("cfg/config.toml"));
+
+        let cfg = crate::config::load_defaults();
+        crate::providers::init(&cfg);
+        let hub = Hub::new(cfg, Some(format!("ui-ag-{}", std::process::id())), Box::new(|_, _| {}), true);
+        hub.add("main", None, "", "", None, false, Some(proj.clone())).unwrap();
+        let mut app = App::blank(hub.clone());
+        app.load_view("main");
+        app.set_active("main");
+
+        // no agents yet: prints setup instructions, does not open a picker
+        app.command("/agents");
+        assert!(app.picker.is_none());
+        assert!(matches!(app.views["main"].items.back(), Some(Item::Note(s)) if s.contains(".qh/agents/")));
+
+        // add an agent file
+        std::fs::create_dir_all(proj.join(".qh/agents")).unwrap();
+        std::fs::write(
+            proj.join(".qh/agents/reviewer.md"),
+            "---\nname: reviewer\ndescription: Check diffs\nmodel: openai:gpt-5\ntools: read_file, grep\n---\nReview strictly.\n",
+        ).unwrap();
+
+        // /agents opens picker
+        app.command("/agents");
+        let p = app.picker.take().expect("expected agents picker");
+        assert_eq!(p.cmd, "/agents");
+        assert_eq!(p.all.len(), 1);
+        assert_eq!(p.all[0].0, "reviewer");
+
+        // /agents list prints name, description, model and path
+        app.command("/agents list");
+        assert!(matches!(
+            app.views["main"].items.back(),
+            Some(Item::Note(s)) if s.contains("reviewer") && s.contains("Check diffs") && s.contains("openai:gpt-5") && s.contains("reviewer.md")
+        ));
+
+        // /agents unknown errors listing known agents
+        app.command("/agents nope");
+        assert!(matches!(app.views["main"].items.back(), Some(Item::Err(s)) if s.contains("no agent nope") && s.contains("reviewer")));
+
+        // /agents reviewer opens a new active tab running that agent
+        app.command("/agents reviewer");
+        assert_eq!(app.active, "reviewer");
+        let w = hub.get("reviewer").expect("expected reviewer tab");
+        let s = lock(&w.set);
+        assert_eq!((s.provider.as_str(), s.model.as_str(), s.agent.as_deref()), ("openai", "gpt-5", Some("reviewer")));
+        let names: Vec<&str> = s.tools.iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+        assert_eq!(names, vec!["read_file", "grep"]);
     }
 }

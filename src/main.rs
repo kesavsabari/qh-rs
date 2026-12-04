@@ -44,6 +44,7 @@ mod team;
 mod tls;
 mod teamcrypto;
 mod teamroles;
+mod rolesview;
 mod teamsetup;
 mod teamview;
 mod textcall;

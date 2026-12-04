@@ -6603,6 +6603,11 @@ pub(crate) mod tests {
 /// A team for the screen tests: two handovers that clash on checkout.tsx, a question held
     /// because it promises something, one handover taken, answers sent alone, requests about to
     /// expire, a trusted teammate on one topic who is focusing.
+    /// Give the demo a member key, so role changes can be signed in screen tests.
+    pub(crate) fn demo_secret(repo: &str) {
+        with(repo, |s| s.secret = Some(x25519_dalek::StaticSecret::from([5; 32])));
+    }
+
     pub(crate) fn install_flow_demo(repo: &str) {
         let mut s = state("kesav");
         s.repo = repo.into();
@@ -8914,11 +8919,22 @@ pub fn roles(repo: &str, arg: &str) -> Result<String, String> {
                             role[k] = json!(g.split(',').filter(|x| !x.is_empty()).collect::<Vec<_>>());
                         }
                         Some(("up-to", g)) => role["grant_up_to"] = json!(g),
-                        _ => return Err(format!("don't know {r}: use read=a/**,b write=src/** up-to=<role>")),
+                        Some(("tabs", g)) => role["sessions"] = json!(g.split(',').filter(|x| !x.is_empty()).collect::<Vec<_>>()),
+                        Some(("spend", g)) => {
+                            let v: Vec<f64> = g.split(',').filter_map(|x| x.trim_start_matches('$').parse().ok()).collect();
+                            let [req, day] = v[..] else { return Err("spend=<per request>,<per day> in dollars, e.g. spend=2,10".into()) };
+                            role["spend"] = json!([req, day]);
+                        }
+                        _ => return Err(format!("don't know {r}: use read=a/**,b write=src/** up-to=<role> tabs=<tab,…> spend=<request>,<day>")),
                     }
                 }
                 let desc = s.pol.policy.describe(&serde_json::from_value(role.clone()).map_err(|e| e.to_string())?);
                 propose(s, "define-role", json!({"role": role}), format!("role {name} defined: {desc}"))
+            }
+            ["never", globs @ ..] => {
+                let paths: Vec<&str> = globs.iter().flat_map(|g| g.split(',')).filter(|g| !g.is_empty()).collect();
+                let msg = if paths.is_empty() { "no team-wide never-paths now".to_string() } else { format!("nobody's work reads or writes {} (leads included)", paths.join(", ")) };
+                propose(s, "never", json!({"paths": paths}), msg)
             }
             ["delete", name] => propose(s, "delete-role", json!({"name": name}), format!("role {name} deleted; its holders are members now")),
             ["rekey"] => propose(s, "rekey", json!({"login": me, "key": my_sign}), "your role changes are signed with this machine's key from now on".into()),
@@ -8975,6 +8991,16 @@ pub fn roles(repo: &str, arg: &str) -> Result<String, String> {
                 s.pol.save(repo);
                 Ok(msg)
             }
+            [_, role, until] if until.starts_with("for=") => {
+                let l = who(0)?;
+                let days: u64 = until[4..].trim_end_matches('d').parse().map_err(|_| "for=<days>, e.g. for=14d".to_string())?;
+                let end = t + days.max(1) * 86_400;
+                match s.pol.propose(repo, &secret, &me, "grant", json!({"login": l, "role": role, "until": end}), &key_of, t) {
+                    Ok(()) => { s.dirty = true; Ok(format!("{l} is {role} until {}, then a member again", clock(end))) }
+                    Err(e) if e.contains("waiting") => { s.dirty = true; Ok(format!("giving {l} {role} needs a second lead: they'll see it in /roles")) }
+                    Err(e) => Err(e),
+                }
+            }
             [_, role] => {
                 let l = who(0)?;
                 if *role == "member" {
@@ -8996,7 +9022,7 @@ pub fn roles(repo: &str, arg: &str) -> Result<String, String> {
     }).ok_or("team mode isn't on for this project: /team on first".to_string())?
 }
 
-pub const ROLES_USAGE: &str = "usage: /roles [setup [lead…] | accept | decline | <who> <role> | define <name> <a,b,…> [read=…] [write=…] [up-to=<role>] | \
+pub const ROLES_USAGE: &str = "usage: /roles [setup [lead…] | accept | decline | <who> <role> [for=<days>d] | define <name> <a,b,…> [read=…] [write=…] [up-to=<role>] [tabs=…] [spend=<req>,<day>] | never <globs> | \
 delete <name> | local <who> … | why <who> [action] | test <who> <action> [path] | log | yes | stop|unstop|clear <who> | rekey [<who>] | \
 reroot <lead…> | reroot accept | off | on]";
 
@@ -9191,4 +9217,51 @@ pub fn raise_cap(tab: &str) {
         let more = s.pol.policy.role(&from).spend.map_or(0.0, |(r, _)| r);
         if let Some(e) = s.spend_req.get_mut(tab) { e.2 += more }
     });
+}
+
+/// What the Roles page shows.
+pub struct RolesInfo {
+    pub active: bool,
+    pub version: u64,
+    pub i_lead: bool,
+    pub people: Vec<(String, String, String)>, // login, role, what it allows (plain words)
+    pub custom: Vec<crate::policy::Role>,
+    pub holders: HashMap<String, Vec<String>>, // role -> who has it
+    pub status: String,                        // the /roles text, for the top of the page
+}
+
+pub fn roles_info() -> Option<RolesInfo> {
+    let repo = repo()?;
+    let status = roles(&repo, "").unwrap_or_default();
+    cur(|s| {
+        let p = &s.pol.policy;
+        let mut people: Vec<String> = s.peers.keys().cloned().chain(p.roles.keys().cloned()).filter(|l| *l != s.me).collect();
+        people.sort();
+        people.dedup();
+        let mut holders: HashMap<String, Vec<String>> = HashMap::new();
+        let people = people.into_iter().map(|l| {
+            let r = p.role(&l);
+            holders.entry(r.name.clone()).or_default().push(l.clone());
+            let d = p.describe(&r);
+            (l, r.name, d)
+        }).collect();
+        RolesInfo { active: s.pol.active(), version: p.v, i_lead: p.is_lead(&s.me), people,
+                    custom: p.custom.values().cloned().collect(), holders, status }
+    })
+}
+
+/// Sign and keep a role change from the Roles page (same checks as /roles).
+pub fn roles_propose(kind: &str, body: Value) -> Result<(), String> {
+    let repo = repo().ok_or("team mode is off")?;
+    with(&repo, |s| {
+        let me = s.me.clone();
+        let secret = s.secret.clone().ok_or("team mode isn't on for this project")?;
+        let my_sign = tc::sign_pub(&secret);
+        let pins = s.pins.clone();
+        let key_of = |l: &str| if l == me { Some(my_sign.clone()) } else { pins.get(l).map(|p| p.1.clone()) };
+        s.pol.propose(&repo, &secret, &me, kind, body, &key_of, now())?;
+        s.dirty = true;
+        bump();
+        Ok(())
+    }).ok_or("team mode is off".to_string())?
 }

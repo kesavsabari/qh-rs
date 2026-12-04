@@ -389,10 +389,11 @@ const EDITING: usize = 7;
 const AGREE: usize = 8;
 const TAKEN: usize = 9;
 const ANSWERED: usize = 10;
+const ROLES: usize = 11;
 
 /// The menu down the left, in order: (page, group heading it starts, name). Number keys pick by
 /// place (0 is the tenth); the last is reached with ← then ↑↓.
-const MENU: [(usize, Option<&str>, &str); 11] = [
+const MENU: [(usize, Option<&str>, &str); 12] = [
     (0, None, "Home"),
     (REQUESTS, Some("NEEDS YOU"), "Asked you"),
     (OUTGOING, None, "You asked"),
@@ -404,6 +405,7 @@ const MENU: [(usize, Option<&str>, &str); 11] = [
     (CHAT, Some("TEAM"), "Chat"),
     (ANSWERED, None, "Agent answered"),
     (ACTIVITY, None, "Activity"),
+    (ROLES, None, "Roles"),
 ];
 const MENU_W: u16 = 34;
 
@@ -419,7 +421,8 @@ fn menu_pos(tab: usize) -> usize {
 #[derive(Default)]
 pub struct TeamView {
     tab: usize,
-    sel: [usize; 11],
+    sel: [usize; 12],
+    roles: crate::rolesview::RolesPage,
     later: Option<(String, u64, usize)>, // picking when a put-off request comes back: (from, id, choice)
     typing: Option<(To, String)>,
     scroll: u16,
@@ -552,6 +555,18 @@ impl TeamView {
                 _ => {}
             }
             return Act::None;
+        }
+        // the Roles page: its editor and picker take every key; the list takes its own
+        if self.tab == ROLES && !self.in_menu {
+            let mine = self.roles.busy() || matches!(k.code, KeyCode::Up | KeyCode::Down | KeyCode::Enter
+                | KeyCode::Char('j' | 'k' | 'n' | 'e' | 'd'));
+            if mine {
+                return match self.roles.key(k, &Self::root(cwd)) {
+                    crate::rolesview::Out::None => Act::None,
+                    crate::rolesview::Out::Note(m) => Act::Note(m),
+                    crate::rolesview::Out::Err(e) => Act::Err(e),
+                };
+            }
         }
         // f: focus till the next half hour after an hour, f again stops
         if k.code == KeyCode::Char('f') && !(self.tab == 0 && self.detail) {
@@ -739,6 +754,11 @@ impl TeamView {
         Act::None
     }
 
+    #[cfg(test)]
+    fn roles_rows_for_test(&self) -> Vec<String> {
+        self.roles.rows_for_test()
+    }
+
     fn rows(&self, hub: &Hub, root: &Path) -> usize {
         match self.tab {
             0 => people(hub, root).iter().map(|p| p.sessions.len()).sum(),
@@ -864,6 +884,7 @@ impl TeamView {
             ANSWERED => self.draw_list(f, body, crate::team::answer_log().into_iter().map(|a| (crate::team::clock(a.ts), format!("{}: {}", a.to, a.question),
                                 format!("\"{}\" · {}", clip(&a.answer.replace('\n', " "), 40), if a.taken_back { "taken back" } else if a.promise { "promise" } else { "fact" }))).collect(),
                                 false, "", "your agent hasn't answered anyone without you yet"),
+            ROLES => self.roles.draw(f, body),
             EDITING => { let rows = editing_rows(&ppl); self.draw_list(f, body, rows, false, "", "nobody is changing code that isn't on main") }
             AGREE => self.draw_list(f, body, contracts(&ppl).into_iter().map(|(a, b, n)| (n, format!("{b} counts on it"), format!("made by {a}"))).collect(),
                                 false, "", "no agreements yet: when a teammate's code uses a name yours made, it shows here"),
@@ -932,12 +953,13 @@ impl TeamView {
             (_, REQUESTS) => "↑↓ pick · Enter or a accept · r reply · d decline (say why) · l later · A always answer their questions · ← menu · Esc back",
             (_, OUTGOING) => "↑↓ pick · s send again · w take it back · x let an expired one go · ← menu · Esc back",
             (_, TAKEN) => "↑↓ pick · Enter start on what's left · m ask them · d done · ← menu · Esc back",
+            (_, ROLES) => self.roles.hint(),
             (_, ANSWERED) => "↑↓ pick · u take back an answer (they get a correction) · ← menu · Esc back",
             (_, ISSUES) => "↑↓ pick · Enter start it in its own branch and session · r refresh · ← menu · Esc back",
             (_, PRS) => "↑↓ pick · Enter have your current session review it · r refresh · ← menu · Esc back",
             _ => "↑↓ scroll · ← menu · Esc back",
         };
-        let keys = if self.later.is_some() || self.typing.is_some() { keys.to_string() }
+        let keys = if self.later.is_some() || self.typing.is_some() || (self.tab == ROLES && self.roles.busy()) { keys.to_string() }
                    else { format!("f {} · {keys}", if crate::team::focusing().is_some() { "stop focusing" } else { "focus" }) };
         f.render_widget(Paragraph::new(Line::styled(format!(" {keys}"), Style::new().fg(theme::dim()))), hint);
     }
@@ -971,6 +993,7 @@ impl TeamView {
                 PRS => (gh.prs.len().to_string(), "open pull requests".into(), false),
                 CHAT => (unread.to_string(), if unread > 0 { format!("{unread} unread") } else { "team, private, groups".into() }, unread > 0),
                 TAKEN => { let n = crate::team::taken().len(); (n.to_string(), "handovers you accepted".into(), false) }
+                ROLES => (String::new(), "who may do what here".into(), false),
                 ANSWERED => {
                     let log = crate::team::answer_log();
                     let p = log.iter().filter(|a| a.promise && !a.taken_back).count();
@@ -1631,6 +1654,36 @@ mod flow_screen_tests {
         crate::team::tests::install_flow_demo(&repo);
         let hub = Hub::new(crate::config::load_defaults(), Some(format!("{name}-{}", std::process::id())), Box::new(|_, _| {}), true);
         (env, repo, hub, std::env::temp_dir())
+    }
+
+    #[test]
+    fn the_roles_page_lists_people_and_the_checklist_signs_a_role() {
+        let (_env, repo, hub, cwd) = demo("roles");
+        crate::team::tests::demo_secret(&repo);
+        let mut v = TeamView::open(&cwd);
+        v.tab = ROLES;
+        let s = screen(&mut v, &hub, &cwd);
+        assert!(s.contains("no team roles yet"), "{s}");
+        crate::team::roles(&repo, "setup").unwrap();
+        crate::team::roles(&repo, "sam trusted").unwrap();
+        let s = screen(&mut v, &hub, &cwd);
+        assert!(s.contains("sam") && s.contains("trusted") && s.contains("+ new role"), "{s}");
+        // n: a new role, typed name, Space ticks "run commands", Enter signs it
+        key(&mut v, &hub, &cwd, KeyCode::Char('n'));
+        for c in "builder".chars() { key(&mut v, &hub, &cwd, KeyCode::Char(c)); }
+        let s = screen(&mut v, &hub, &cwd);
+        if std::env::var("QH_SHOW").is_ok() { println!("{s}") }
+        assert!(s.contains("NEW ROLE") && s.contains("builder") && s.contains("run commands in that work") && s.contains("risky"), "{s}");
+        // down to "run" and tick it
+        let rows = v.roles_rows_for_test();
+        let at = rows.iter().position(|r| r == "run").unwrap();
+        for _ in 0..at { key(&mut v, &hub, &cwd, KeyCode::Down); }
+        key(&mut v, &hub, &cwd, KeyCode::Char(' '));
+        match key(&mut v, &hub, &cwd, KeyCode::Enter) { Act::Note(m) => assert!(m.contains("builder") && m.contains("run commands"), "{m}"), _ => panic!("not signed") }
+        let s = screen(&mut v, &hub, &cwd);
+        if std::env::var("QH_SHOW").is_ok() { println!("{s}") }
+        assert!(s.contains("THE TEAM'S OWN ROLES") && s.contains("builder"), "{s}");
+        crate::team::tests::drop_demo(&repo);
     }
 
     #[test]

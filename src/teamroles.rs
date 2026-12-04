@@ -236,6 +236,14 @@ impl Roles {
         if let Some(why) = p.frozen {
             return Err(why);
         }
+        if p.pending_reroot.is_some() {
+            // enough signers: it now waits for each machine's yes (/roles reroot accept); publish it
+            let d = chain.pop().expect("pushed above");
+            self.drafts.retain(|x| x.v != d.v);
+            self.drafts.push(d);
+            self.save(repo);
+            return Ok(());
+        }
         if p.v != chain.len() as u64 {
             return Err("that change didn't apply".into());
         }
@@ -245,6 +253,46 @@ impl Roles {
         self.synced = now;
         self.save(repo);
         Ok(())
+    }
+
+    /// Say yes to a reroot that has its signers: it applies here (each machine decides for itself).
+    pub fn accept_reroot(&mut self, repo: &str, draft: Version, key_of: &dyn Fn(&str) -> Option<String>,
+                         seen_days: &dyn Fn(&str) -> Option<u64>, now: u64) -> Result<(), String> {
+        if draft.kind != "reroot" || draft.v != self.policy.v + 1 || draft.prev != self.policy.head {
+            return Err("no reroot waiting against the policy you follow".into());
+        }
+        let h = policy::hash(repo, &draft);
+        let mut reroots = self.reroots.clone();
+        reroots.push(h);
+        let mut chain = self.chain.clone();
+        chain.push(draft);
+        let checked = self.chain.iter().map(|v| policy::hash(repo, v)).collect();
+        let p = policy::walk_known(repo, &chain, None, key_of, seen_days, &|_| false, &reroots, &checked);
+        if let Some(why) = p.frozen {
+            return Err(why);
+        }
+        if p.v != chain.len() as u64 {
+            return Err("that reroot doesn't apply yet".into());
+        }
+        self.reroots = reroots;
+        self.drafts.clear();
+        self.chain = chain;
+        self.policy = p;
+        self.synced = now;
+        self.save(repo);
+        Ok(())
+    }
+
+    /// Our answer to someone else's first policy (`offered`): yes pins it, no forgets it.
+    pub fn answer_offer(&mut self, repo: &str, yes: bool) -> Result<String, String> {
+        let (h, by) = self.offered.take().ok_or("no one has offered to set up roles")?;
+        if yes {
+            self.pin = h;
+            self.save(repo);
+            Ok(format!("you follow {by}'s team roles now; they show up at the next board read"))
+        } else {
+            Ok(format!("declined {by}'s roles: nothing changes here"))
+        }
     }
 
     /// The chain holds an old key for us (we're on a new machine): our changes won't check until
@@ -294,7 +342,7 @@ impl Roles {
         let checked = self.chain.iter().map(|v| policy::hash(repo, v)).collect();
         let p = policy::walk_known(repo, &chain, None, key_of, &|_| None, &|_| false, &self.reroots, &checked);
         if let Some(why) = p.frozen {
-            if why.contains("needs a second lead") {
+            if why.contains("needs a second lead") || why.contains("needs at least 2 trusted") {
                 self.drafts.retain(|d| d.v != chain[chain.len() - 1].v);
                 self.drafts.push(chain[chain.len() - 1].clone());
                 self.save(repo);

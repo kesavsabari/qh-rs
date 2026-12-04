@@ -69,7 +69,7 @@ Ctrl+Y  side chat (again: switch focus) · Ctrl+F  keep side chat in main";
 
 
 /// What the `/` autocomplete offers; custom commands are added from .qh/commands.
-const COMMANDS: [(&str, &str); 55] = [
+const COMMANDS: [(&str, &str); 56] = [
     ("/memory", "what qh remembers: list, open, edit, forget"),
     ("/btw", "side chat on a message; it isn't added to the main chat"),
     ("/model", "pick this tab's model"), ("/provider", "connect providers: sign in, keys"),
@@ -84,7 +84,7 @@ const COMMANDS: [(&str, &str); 55] = [
     ("/msg", "message another tab"), ("/sessions", "saved sessions"), ("/allow", "auto-approve rules; /allow localhost:3000 lets the browser open it"), ("/sandbox", "what commands and tools may touch"),
     ("/tasks", "background tasks; /tasks stop <id>"), ("/review", "review changes, a PR or a branch"), ("/init", "write AGENTS.md"), ("/rewind", "go back to before a message"), ("/export", "session as Markdown"),
     ("/release", "let held messages through"), ("/pause", "hold automatic messaging"), ("/resume", "resume messaging"),
-    ("/mcp", "MCP servers"), ("/team", "your team: start or join; in a team, opens the team room (Ctrl+T)"), ("/relay", "relay server for teammates nothing else reaches"), ("/agents", "open a tab with a custom agent"), ("/commands", "your own /commands"), ("/help", "everything"), ("/docs", "open the docs in your browser"), ("/update", "install the newest qh"), ("/project", "switch project (Ctrl+P)"),
+    ("/mcp", "MCP servers"), ("/team", "your team: start or join; in a team, opens the team room (Ctrl+T)"), ("/roles", "team roles: who may do what on your machine"), ("/relay", "relay server for teammates nothing else reaches"), ("/agents", "open a tab with a custom agent"), ("/commands", "your own /commands"), ("/help", "everything"), ("/docs", "open the docs in your browser"), ("/update", "install the newest qh"), ("/project", "switch project (Ctrl+P)"),
     ("/image", "attach an image to your next message (Ctrl+V pastes one)"),
     ("/anyway", "let this tab edit what a teammate is changing"),
     ("/answers", "may teammates' agents ask yours: auto · ask · off"),
@@ -2719,6 +2719,15 @@ impl App {
             "/docs" => {
                 crate::platform::open_url(crate::platform::DOCS);
                 self.note(&a, format!("opening the docs: {}", crate::platform::DOCS));
+            }
+            "/roles" => {
+                let Some((_, repo)) = crate::team::github_repo(&m.cwd()) else {
+                    return self.err(&a, "this folder isn't on GitHub, so it has no team");
+                };
+                match crate::team::roles(&repo, arg) {
+                    Ok(msg) => self.note(&a, msg),
+                    Err(e) => self.err(&a, e),
+                }
             }
             "/team" => match arg {
                 "on" if crate::team::github_repo(&m.cwd()).is_none() => self.note(&a,

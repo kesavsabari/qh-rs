@@ -798,7 +798,7 @@ fn normalize_path(path: &str) -> Option<String> {
 }
 
 impl Policy {
-    fn find_role(&self, name: &str) -> Option<Role> {
+    pub fn find_role(&self, name: &str) -> Option<Role> {
         builtin_by_name(name).or_else(|| self.custom.get(name).cloned())
     }
 

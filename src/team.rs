@@ -6217,6 +6217,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn team_roles_reach_incoming_work_and_questions() {
+        use std::sync::atomic::AtomicUsize;
+        let repo = format!("req/roles{}", std::process::id());
+        let kb = x25519_dalek::StaticSecret::from([7; 32]);
+        let keys: HashMap<String, String> = [("bob".to_string(), tc::sign_pub(&kb))].into_iter().collect();
+        let key_of = |l: &str| keys.get(l).cloned();
+        let mut s = state("bob");
+        s.repo = repo.clone();
+        s.pol.propose(&repo, &kb, "bob", "genesis", json!({"leads": ["bob"]}), &key_of, now()).unwrap();
+        s.pol.propose(&repo, &kb, "bob", "grant", json!({"login": "alice", "role": "viewer"}), &key_of, now()).unwrap();
+        STATES.lock().unwrap().get_or_insert_with(HashMap::new).insert(repo.clone(), s);
+        let delivered = std::sync::Arc::new(AtomicUsize::new(0));
+        let d2 = delivered.clone();
+        let hooks = Hooks { deliver: Box::new(move |_, _| { d2.fetch_add(1, Relaxed); }), ..quiet() };
+        // the team has alice as viewer: her work is dropped though you never limited her yourself
+        let mut p = peer("alice", &["main"], true);
+        p.outbox = vec![json!({"id": 1, "to": "bob", "session": "main", "text": "fix it", "ts": now()})];
+        take_in(&repo, &"bob".to_string(), None, p, &hooks, &mut false);
+        assert!(with(&repo, |s| s.pending.is_empty()).unwrap(), "viewer's work dropped");
+        // maintainer, and you opt in to auto-accept here: it starts on its own
+        with(&repo, |s| {
+            s.pol.propose(&repo, &kb, "bob", "grant", json!({"login": "alice", "role": "maintainer"}), &key_of, now()).unwrap();
+            s.pol.limits.insert("alice".into(), crate::policy::Limit { auto_accept: true, ..Default::default() });
+        });
+        let mut p = peer("alice", &["main"], true);
+        p.outbox = vec![json!({"id": 2, "to": "bob", "session": "main", "text": "fix it", "ts": now()})];
+        take_in(&repo, &"bob".to_string(), None, p, &hooks, &mut false);
+        assert_eq!(delivered.load(Relaxed), 1, "started on its own");
+        // without your opt-in it waits for you, as before roles
+        with(&repo, |s| s.pol.limits.clear());
+        let mut p = peer("alice", &["main"], true);
+        p.outbox = vec![json!({"id": 3, "to": "bob", "session": "main", "text": "and this", "ts": now()})];
+        take_in(&repo, &"bob".to_string(), None, p, &hooks, &mut false);
+        assert_eq!(delivered.load(Relaxed), 1);
+        assert!(with(&repo, |s| s.pending.iter().any(|i| i.id == 3)).unwrap(), "waits in Requests");
+        let audit = crate::teamroles::audit_tail(&repo, 10).join("\n");
+        assert!(audit.contains("alice  work") && audit.contains("deny") && audit.contains("allow"), "{audit}");
+        STATES.lock().unwrap().as_mut().unwrap().remove(&repo);
+    }
+
+    #[test]
     fn promises_go_alone_only_to_the_trusted_on_their_topics() {
         let repo = format!("req/trust{}", std::process::id());
         let mut s = state("alice");
@@ -8723,3 +8764,228 @@ pub(crate) mod tests {
     }
 }
 
+
+// ---- /roles: team roles (see policy.rs, teamroles.rs) ----
+
+/// What `/roles` and `/roles <cmd>` do. Every change is signed with our key and checked against
+/// the chain before it's kept; teammates check it again on their machines.
+pub fn roles(repo: &str, arg: &str) -> Result<String, String> {
+    use crate::policy::Decision;
+    let w: Vec<&str> = arg.split_whitespace().collect();
+    let tok = token();
+    let t = now();
+    // the admin check for `setup`, outside the state lock (it may ask GitHub)
+    let me_admin = match (w.first(), &tok) {
+        (Some(&"setup"), Some(tok)) => with(repo, |s| s.me.clone()).map(|me| is_admin(repo, &me, tok)).unwrap_or(false),
+        _ => false,
+    };
+    with(repo, |s| {
+        let me = s.me.clone();
+        let secret = s.secret.clone().ok_or("team mode isn't on for this project: /team on first")?;
+        let my_sign = tc::sign_pub(&secret);
+        let pins = s.pins.clone();
+        let key_of = |l: &str| if l == me { Some(my_sign.clone()) } else { pins.get(l).map(|p| p.1.clone()) };
+        let ts: HashMap<String, u64> = s.peers.iter().map(|(l, p)| (l.clone(), p.ts)).collect();
+        let seen = |l: &str| if l == me { Some(0) } else { ts.get(l).map(|x| t.saturating_sub(*x) / 86_400) };
+        let who = |i: usize| w.get(i).map(|x| x.trim_start_matches('@').to_string()).ok_or("say who".to_string());
+        let mut propose = |s: &mut State, kind: &str, body: Value, done: String| -> Result<String, String> {
+            s.pol.propose(repo, &secret, &me, kind, body, &key_of, t)?;
+            s.dirty = true;
+            Ok(done)
+        };
+        let out = match w.as_slice() {
+            [] => Ok(roles_status(s, t)),
+            ["setup", more @ ..] => {
+                if !s.pol.chain.is_empty() || s.pol.offered.is_some() {
+                    return Err("this team already has roles (or someone offered them): /roles".into());
+                }
+                let mut leads = vec![me.clone()];
+                leads.extend(more.iter().map(|l| l.trim_start_matches('@').to_string()).filter(|l| *l != me));
+                if let Some(l) = leads.iter().find(|l| key_of(l).is_none()) {
+                    return Err(format!("{l} hasn't joined the team yet (no key to check their changes with)"));
+                }
+                let mut msg = format!("team roles are on: {} lead{}. Everyone else is a member until a lead says otherwise. ",
+                    leads.join(", "), if leads.len() == 1 { "" } else { "s" });
+                msg += if me_admin { "GitHub confirms you're a repo admin, so teammates take this at once." }
+                       else { "You aren't a repo admin on GitHub, so each teammate is asked once to accept you as lead." };
+                if leads.len() == 1 {
+                    msg += "\nTip: add a second lead (/roles <who> lead). With one lead, one lost laptop or stolen key is the whole team's problem.";
+                }
+                propose(s, "genesis", json!({"leads": leads}), msg)
+            }
+            ["accept"] => s.pol.answer_offer(repo, true),
+            ["decline"] => s.pol.answer_offer(repo, false),
+            ["off"] => { s.pol.off = true; s.pol.save(repo); Ok("team roles are off on this machine: your own /team role rules apply, as before roles".into()) }
+            ["on"] => { s.pol.off = false; s.pol.save(repo); Ok("team roles are on again on this machine".into()) }
+            ["log"] => {
+                let mut lines: Vec<String> = s.pol.chain.iter().rev().take(15).map(|v| format!("v{}  {}  {}  {}  {}",
+                    v.v, clock(v.at), v.by, v.kind, clip_to(&v.body.to_string(), 80))).collect();
+                lines.reverse();
+                lines.push(String::new());
+                lines.push("decisions about teammates on this machine (newest last):".into());
+                lines.extend(crate::teamroles::audit_tail(repo, 20));
+                Ok(lines.join("\n"))
+            }
+            ["why", rest @ ..] => {
+                let login = who(1)?;
+                let local = s.roles.get(&login).cloned();
+                let acts: Vec<&str> = if rest.len() > 1 { vec![rest[1]] } else { crate::policy::ACTIONS.to_vec() };
+                let role = s.pol.policy.role(&login);
+                let mut out = vec![format!("{login}: team role {}{}", role.name,
+                    if s.pol.active() { String::new() } else { " (team roles not in force here: your own rules apply)".into() })];
+                for a in acts {
+                    let d = s.pol.decide(local.as_deref(), &login, a, t);
+                    out.push(format!("  {a:<12} {}", match d { Decision::Auto => "yes, on its own".to_string(), Decision::Ask => "asks you first".into(), Decision::Deny(w) => format!("no: {w}") }));
+                }
+                Ok(out.join("\n"))
+            }
+            ["test", _, action, path @ ..] => {
+                let login = who(1)?;
+                let d = s.pol.decide(s.roles.get(&login).map(String::as_str), &login, action, t);
+                let mut out = format!("{login} {action}: {d:?}");
+                if let Some(p) = path.first() {
+                    let lim = s.pol.limits.get(&login);
+                    out += &format!("\n  read {p}: {}\n  write {p}: {}", s.pol.policy.may(&login, "read", p, lim), s.pol.policy.may(&login, "write", p, lim));
+                }
+                Ok(out)
+            }
+            ["define", name, actions, rest @ ..] => {
+                let mut role = json!({"name": name, "actions": actions.split(',').map(str::trim).filter(|a| !a.is_empty()).collect::<Vec<_>>(),
+                                      "read": ["**"], "write": ["**"]});
+                for r in rest {
+                    match r.split_once('=') {
+                        Some(("read", g)) | Some(("write", g)) => {
+                            let k = r.split('=').next().unwrap_or("");
+                            role[k] = json!(g.split(',').filter(|x| !x.is_empty()).collect::<Vec<_>>());
+                        }
+                        Some(("up-to", g)) => role["grant_up_to"] = json!(g),
+                        _ => return Err(format!("don't know {r}: use read=a/**,b write=src/** up-to=<role>")),
+                    }
+                }
+                let desc = s.pol.policy.describe(&serde_json::from_value(role.clone()).map_err(|e| e.to_string())?);
+                propose(s, "define-role", json!({"role": role}), format!("role {name} defined: {desc}"))
+            }
+            ["delete", name] => propose(s, "delete-role", json!({"name": name}), format!("role {name} deleted; its holders are members now")),
+            ["rekey"] => propose(s, "rekey", json!({"login": me, "key": my_sign}), "your role changes are signed with this machine's key from now on".into()),
+            ["rekey", _] => {
+                let l = who(1)?;
+                let k = key_of(&l).ok_or(format!("no key known for {l}"))?;
+                propose(s, "rekey", json!({"login": l, "key": k}), format!("{l}'s role changes are checked with their current key now"))
+            }
+            ["stop", _] => { let l = who(1)?; propose(s, "stop", json!({"login": l}), format!("{l} is stopped: a viewer everywhere until a lead lifts it")) }
+            ["unstop", _] => { let l = who(1)?; propose(s, "unstop", json!({"login": l}), format!("{l} is no longer stopped")) }
+            ["clear", _] => { let l = who(1)?; Ok(if s.pol.clear_hold(repo, &l) { format!("{l} is off hold") } else { format!("{l} isn't on hold") }) }
+            ["cosign"] | ["yes"] => {
+                let head = (s.pol.policy.v + 1, s.pol.policy.head.clone());
+                let draft = s.peers.values().flat_map(|p| p.policy_drafts.iter())
+                    .find(|d| (d.v, d.prev.clone()) == head && d.by != me && !d.cosign.iter().any(|c| c.by == me)).cloned()
+                    .ok_or("nothing is waiting for your yes")?;
+                let what = format!("{}'s {} {}", draft.by, draft.kind, clip_to(&draft.body.to_string(), 60));
+                s.pol.cosign_draft(repo, &secret, &me, draft, &key_of, t)?;
+                s.dirty = true;
+                Ok(format!("said yes to {what}"))
+            }
+            ["reroot", "accept"] => {
+                let head = (s.pol.policy.v + 1, s.pol.policy.head.clone());
+                let draft = s.peers.values().flat_map(|p| p.policy_drafts.iter()).chain(s.pol.drafts.iter())
+                    .filter(|d| d.kind == "reroot" && (d.v, d.prev.clone()) == head).max_by_key(|d| d.cosign.len()).cloned()
+                    .ok_or("no reroot is waiting")?;
+                s.pol.accept_reroot(repo, draft, &key_of, &seen, t)?;
+                s.dirty = true;
+                Ok(format!("rerooted: the leads are {}", s.pol.policy.leads().join(", ")))
+            }
+            ["reroot", leads @ ..] if !leads.is_empty() => {
+                let leads: Vec<String> = leads.iter().map(|l| l.trim_start_matches('@').to_string()).collect();
+                match s.pol.propose(repo, &secret, &me, "reroot", json!({"leads": leads}), &key_of, t) {
+                    Ok(()) => Ok("reroot applied".into()),
+                    Err(e) if e.contains("waiting") => { s.dirty = true; Ok(format!("reroot to {} signed: it needs one more trusted teammate's yes (/roles yes on their machine), then each teammate accepts it", leads.join(", "))) }
+                    Err(e) => Err(e),
+                }
+            }
+            ["local", _, rest @ ..] => {
+                let l = who(1)?;
+                let lim = s.pol.limits.entry(l.clone()).or_default();
+                let msg = match rest {
+                    ["auto-accept"] | ["auto-accept", "on"] => { lim.auto_accept = true; format!("{l}'s work may start on its own here, if their team role allows it") }
+                    ["auto-accept", "off"] => { lim.auto_accept = false; format!("{l}'s work waits for you here") }
+                    ["deny", a] => { if !lim.deny.iter().any(|x| x == a) { lim.deny.push(a.to_string()) } format!("{l}: no {a} on this machine") }
+                    ["allow", a] => { lim.deny.retain(|x| x != a); format!("{l}: {a} back to what their role says") }
+                    ["read", g] => { lim.read = Some(g.split(',').map(String::from).collect()); format!("{l} reads only {g} here") }
+                    ["write", g] => { lim.write = Some(g.split(',').map(String::from).collect()); format!("{l} writes only {g} here") }
+                    ["deny-write", g] => { lim.deny_write.push(g.to_string()); format!("{l} never writes {g} here") }
+                    ["deny-read", g] => { lim.deny_read.push(g.to_string()); format!("{l} never reads {g} here") }
+                    ["clear"] => { s.pol.limits.remove(&l); format!("{l}: no limits of yours on this machine") }
+                    _ => return Err("usage: /roles local <who> auto-accept [on|off] | deny|allow <action> | read|write <globs> | deny-read|deny-write <glob> | clear".into()),
+                };
+                s.pol.save(repo);
+                Ok(msg)
+            }
+            [_, role] => {
+                let l = who(0)?;
+                if *role == "member" {
+                    propose(s, "revoke", json!({"login": l}), format!("{l} is a member now"))
+                } else {
+                    match s.pol.propose(repo, &secret, &me, "grant", json!({"login": l, "role": role}), &key_of, t) {
+                        Ok(()) => { s.dirty = true; Ok(format!("{l} is {role} now")) }
+                        Err(e) if e.contains("waiting") => { s.dirty = true; Ok(format!("giving {l} {role} needs a second lead: they'll see it in /roles and say /roles yes")) }
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+            _ => Err(ROLES_USAGE.into()),
+        };
+        if out.is_ok() {
+            bump();
+        }
+        out
+    }).ok_or("team mode isn't on for this project: /team on first".to_string())?
+}
+
+pub const ROLES_USAGE: &str = "usage: /roles [setup [lead…] | accept | decline | <who> <role> | define <name> <a,b,…> [read=…] [write=…] [up-to=<role>] | \
+delete <name> | local <who> … | why <who> [action] | test <who> <action> [path] | log | yes | stop|unstop|clear <who> | rekey [<who>] | \
+reroot <lead…> | reroot accept | off | on]";
+
+fn roles_status(s: &State, t: u64) -> String {
+    let r = &s.pol;
+    let mut out = vec![];
+    if let Some((_, by)) = &r.offered {
+        out.push(format!("{by} wants to be this team's first lead: /roles accept, or /roles decline"));
+    }
+    if r.chain.is_empty() {
+        out.push("no team roles yet: everyone follows your own rules (/team role). /roles setup makes you the first lead".into());
+        return out.join("\n");
+    }
+    let p = &r.policy;
+    out.push(format!("team roles, version {}{}{}", p.v,
+        if r.off { " (off on this machine: /roles on)" } else { "" },
+        if r.stale(t) && r.active() { " (not synced for 10+ minutes: nothing starts on its own)" } else { "" }));
+    if let Some(f) = &p.frozen {
+        out.push(format!("  stopped at version {}: {f}", p.v));
+    }
+    out.push(format!("  leads: {}", p.leads().join(", ")));
+    let mut people: Vec<String> = s.peers.keys().cloned().chain(p.roles.keys().cloned()).collect();
+    people.sort();
+    people.dedup();
+    for l in people.iter().filter(|l| **l != s.me) {
+        let role = p.role(l);
+        let mut extra = vec![];
+        if r.held.contains_key(l) { extra.push("on hold: /roles clear".to_string()) }
+        if let Some(lim) = r.limits.get(l) {
+            if lim.auto_accept { extra.push("auto-accept here".into()) }
+            if !lim.deny.is_empty() { extra.push(format!("you deny {}", lim.deny.join(","))) }
+        }
+        out.push(format!("  {l:<16} {:<11} {}{}", role.name, p.describe(&role),
+            if extra.is_empty() { String::new() } else { format!("  [{}]", extra.join("; ")) }));
+    }
+    for (name, role) in &p.custom {
+        out.push(format!("  role {name}: {}", p.describe(role)));
+    }
+    let head = (p.v + 1, p.head.clone());
+    for d in s.peers.values().flat_map(|x| x.policy_drafts.iter()).filter(|d| (d.v, d.prev.clone()) == head && d.by != s.me) {
+        out.push(format!("  waiting for a yes: {}'s {} {} (/roles yes)", d.by, d.kind, clip_to(&d.body.to_string(), 60)));
+    }
+    for d in &r.drafts {
+        out.push(format!("  yours, waiting for another lead: {} {}", d.kind, clip_to(&d.body.to_string(), 60)));
+    }
+    out.join("\n")
+}

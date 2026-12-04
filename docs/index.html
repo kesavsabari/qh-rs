@@ -319,9 +319,9 @@ kbd.press{transform:translateY(2px);border-bottom-width:1px;background:var(--sig
     <p class="lead">The operator's rules. Anything that crosses a line still asks you.</p>
     <div class="grid">
       <div class="cell"><i class="rule"></i><span class="k">01</span><h3>Sandboxed commands</h3><p>They write only in the project, can't read secrets, and reach the network through an allowlist. On Linux, macOS and Windows.</p></div>
-      <div class="cell"><i class="rule"></i><span class="k">02</span><h3>Dangerous still asks</h3><p>Even in auto: <code>rm</code>, <code>sudo</code>, <code>git push</code>, <code>curl | sh</code>.</p></div>
+      <div class="cell"><i class="rule"></i><span class="k">02</span><h3>Dangerous still asks</h3><p>Even in auto: <code>sudo</code>, <code>git push</code>, <code>curl | sh</code>. Other risky commands run only when clearly safe, and qh says why.</p></div>
       <div class="cell"><i class="rule"></i><span class="k">03</span><h3>Secrets stay yours</h3><p><code>~/.ssh</code>, <code>.env</code> and keys are never read without your yes.</p></div>
-      <div class="cell"><i class="rule"></i><span class="k">04</span><h3>Everything undoes</h3><p><code>/undo</code> reverts the last change. <code>/diff</code> shows the whole session.</p></div>
+      <div class="cell"><i class="rule"></i><span class="k">04</span><h3>Everything undoes</h3><p><code>/undo</code> reverts the last change, <code>/rewind</code> goes back to any message. <code>/diff</code> shows the whole session.</p></div>
     </div>
   </section>
 

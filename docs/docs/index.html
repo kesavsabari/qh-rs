@@ -204,10 +204,11 @@ jobs:
     <tr><th>Mode</th><th>What happens</th></tr>
     <tr><td><code>ask</code></td><td>Asks before anything that changes something (the default where commands can't be sandboxed)</td></tr>
     <tr><td><code>auto-edit</code></td><td>Edits files freely; still asks before running commands</td></tr>
-    <tr><td><code>auto</code></td><td>Runs everything except dangerous commands (rm, sudo, git push…) and pay or delete clicks (the default where commands are sandboxed)</td></tr>
+    <tr><td><code>auto</code></td><td>Runs everything except risky commands and pay or delete clicks (the default where commands are sandboxed). A risky command is checked by the model first; if it's clearly safe for this project it runs, and the chat says why</td></tr>
     <tr><td><code>plan</code></td><td>Read-only: it explores and writes a plan; switch mode to let it act</td></tr>
   </table>
   <p>When it asks, you can allow once, deny, or "always" allow that kind of command. <code>/allow</code> lists the rules you've added.</p>
+  <p>Some commands always ask in <code>auto</code>, whatever the model thinks: <code>sudo</code>, disk tools, <code>git push</code>, publishing a package, cloud and deploy CLIs, <code>curl … | sh</code>, and removing your home folder. Set <code>smart_approvals = false</code> to have every risky command ask.</p>
 </section>
 
 <section id="sandbox">
@@ -241,6 +242,14 @@ jobs:
     <tr><td><code>/tasks</code></td><td>Background tasks in this tab; <code>/tasks stop &lt;id&gt;</code> stops one</td></tr>
     <tr><td><code>/new name</code> · <code>/close</code></td><td>Open or close a tab</td></tr>
     <tr><td><code>/undo</code> · <code>/diff</code></td><td>Undo or show the agent's file changes</td></tr>
+    <tr><td><code>/rewind</code></td><td>Go back to an earlier message: the files, the chat, or both. The message goes back into the input</td></tr>
+    <tr><td><code>/review</code> [PR or branch]</td><td>Review the working changes, a branch or a GitHub PR</td></tr>
+    <tr><td><code>/init</code></td><td>Write an <code>AGENTS.md</code> for the project from what's actually there</td></tr>
+    <tr><td><code>/export</code> [path · copy]</td><td>Save the chat as Markdown, or copy it</td></tr>
+    <tr><td><code>/btw</code> · <code>/fork</code></td><td>A side chat about one message, beside the main chat · copy the session at a message into a new tab</td></tr>
+    <tr><td><code>/add-dir path</code></td><td>Let this session read and write another folder too</td></tr>
+    <tr><td><code>/context</code> [size · auto]</td><td>Set the context size for this model</td></tr>
+    <tr><td><code>/agents</code></td><td>Your custom agents from <code>.qh/agents/</code></td></tr>
     <tr><td><code>/compact</code> · <code>/clear</code></td><td>Shrink the conversation, or start the tab fresh</td></tr>
     <tr><td><code>/cwd path</code></td><td>Change this tab's working folder</td></tr>
     <tr><td><code>/new --worktree name</code> · <code>/worktree</code></td><td>Give a tab its own git worktree (<code>.qh/worktrees/name</code>, branch <code>qh/name</code>) so two agents never edit the same checkout</td></tr>
@@ -261,6 +270,8 @@ jobs:
     <tr><td><kbd>Shift</kbd>+<kbd>←</kbd>/<kbd>→</kbd>, <kbd>Alt</kbd>+<kbd>1</kbd>…<kbd>9</kbd></td><td>Switch tabs</td></tr>
     <tr><td><kbd>Ctrl</kbd>+<kbd>G</kbd> · <kbd>Ctrl</kbd>+<kbd>B</kbd></td><td>Grid of tabs · agent map</td></tr>
     <tr><td><kbd>Ctrl</kbd>+<kbd>O</kbd></td><td>Open the last tool output</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>Y</kbd></td><td>Side chat about a message (<code>/btw</code>)</td></tr>
+    <tr><td>Drag with the mouse</td><td>Select text; it's copied when you let go</td></tr>
     <tr><td><kbd>Shift</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd>, <kbd>PgUp</kbd> · <kbd>PgDn</kbd>, or the trackpad</td><td>Scroll</td></tr>
     <tr><td><kbd>Ctrl</kbd>+<kbd>Q</kbd></td><td>Quit</td></tr>
   </table>
@@ -273,7 +284,7 @@ jobs:
 
 <section id="undo">
   <h2>Undo and diff</h2>
-  <p>qh keeps a copy of every file before the agent changes it. <code>/diff</code> shows everything the agent changed this session; <code>/undo</code> puts the last change back.</p>
+  <p>qh keeps a copy of every file before the agent changes it. <code>/diff</code> shows everything the agent changed this session; <code>/undo</code> puts the last change back. <code>/rewind</code> goes back further: pick any earlier message and restore the files, the chat, or both to that point.</p>
 </section>
 
 <section id="team">
@@ -329,14 +340,14 @@ jobs:
 
 <section id="instructions">
   <h2>Project instructions</h2>
-  <p>Put a <code>QH.md</code> file in your project with anything the agent should always know or follow ("use pytest", "never touch the migrations folder"). qh also reads <code>AGENTS.md</code> or <code>CLAUDE.md</code> if there's no <code>QH.md</code>. Instructions for every project go in <code>QH.md</code> in the <a href="#config">config folder</a>.</p>
+  <p>Put a <code>QH.md</code> file in your project with anything the agent should always know or follow ("use pytest", "never touch the migrations folder"). qh also reads <code>AGENTS.md</code> or <code>CLAUDE.md</code> if there's no <code>QH.md</code>. Instructions for every project go in <code>QH.md</code> in the <a href="#config">config folder</a>. <code>/init</code> writes a first <code>AGENTS.md</code> for you.</p>
 </section>
 
 <section id="custom">
   <h2>Your own commands</h2>
-  <p>A markdown file becomes a command: <code>.qh/commands/review.md</code> in your project gives you <code>/review</code>. Its text is sent as your message; <code>$ARGUMENTS</code> in it is replaced by whatever you type after the command. Commands for every project go in <code>commands/</code> in the config folder. <code>/commands</code> lists them.</p>
-  <pre><code><span class="c"># .qh/commands/review.md</span>
-Review the changes in $ARGUMENTS for bugs and missing tests. Be brief.</code></pre>
+  <p>A markdown file becomes a command: <code>.qh/commands/tests.md</code> in your project gives you <code>/tests</code>. Its text is sent as your message; <code>$ARGUMENTS</code> in it is replaced by whatever you type after the command. Commands for every project go in <code>commands/</code> in the config folder. <code>/commands</code> lists them.</p>
+  <pre><code><span class="c"># .qh/commands/tests.md</span>
+Write missing tests for $ARGUMENTS and run them. Be brief.</code></pre>
 </section>
 
 <section id="skills">
@@ -401,6 +412,7 @@ trusted = false   <span class="c"># true: run its tools without asking</span></c
     <tr><td><code>cost_warn</code></td><td>Warn once when a session's spend on API keys passes this many dollars (default <code>2.00</code>, <code>0</code> = off). The status bar shows the spend; <code>/tokens</code> breaks it down</td></tr>
     <tr><td><code>mode</code></td><td>Start mode: <code>ask</code>, <code>auto-edit</code>, <code>auto</code> or <code>plan</code></td></tr>
     <tr><td><code>profile</code></td><td>Tool set: <code>coding</code>, <code>general</code>, <code>browser</code> or <code>all</code></td></tr>
+    <tr><td><code>smart_approvals</code></td><td>In <code>auto</code>, let the model pass clearly safe risky commands (default <code>true</code>)</td></tr>
     <tr><td><code>allow</code></td><td>Commands that never need approval, e.g. <code>["cargo*", "npm test"]</code></td></tr>
     <tr><td><code>browser_headless</code></td><td><code>true</code> hides the browser window the agent uses</td></tr>
     <tr><td><code>notify</code></td><td>When a turn over 10&nbsp;s ends or a permission waits while the terminal is in the background: <code>"auto"</code> (default) rings the bell and sends a terminal notification; <code>"desktop"</code> also uses <code>notify-send</code> or <code>osascript</code>; <code>"off"</code> stays quiet</td></tr>

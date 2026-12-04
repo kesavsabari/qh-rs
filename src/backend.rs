@@ -98,20 +98,38 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(|x| x.as_str()).unwrap_or("")
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn ollama(host: &str, key: Option<&str>, model: &str, messages: &[Value], tools: &[Value], think: &str, ctx: usize,
-              keep_alive: &str, on: &mut dyn FnMut(bool, &str) -> bool) -> Result<Reply, Error> {
+/// Drop qh-only metadata keys (like `btw`) before sending messages to a backend.
+fn strip_meta(messages: &[Value]) -> Vec<Value> {
+    messages.iter().map(|m| match m.as_object() {
+        Some(o) if o.contains_key("btw") => {
+            let mut o = o.clone();
+            o.remove("btw");
+            Value::Object(o)
+        }
+        _ => m.clone(),
+    }).collect()
+}
+
+fn ollama_body(model: &str, messages: &[Value], tools: &[Value], think: &str, ctx: usize, keep_alive: &str) -> Value {
     // gpt-oss takes a level; the other thinking models only on/off
     let flag = match think {
         "" => json!(false),
         "low" | "medium" | "high" if model.starts_with("gpt-oss") => json!(think),
         _ => json!(true),
     };
+    let messages = strip_meta(messages);
     let mut body = json!({"model": model, "messages": messages, "stream": true, "think": flag,
                           "keep_alive": keep_alive, "options": {"num_ctx": ctx}});
     if !tools.is_empty() {
         body["tools"] = Value::from(tools.to_vec());
     }
+    body
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ollama(host: &str, key: Option<&str>, model: &str, messages: &[Value], tools: &[Value], think: &str, ctx: usize,
+              keep_alive: &str, on: &mut dyn FnMut(bool, &str) -> bool) -> Result<Reply, Error> {
+    let body = ollama_body(model, messages, tools, think, ctx, keep_alive);
     let r = post(&format!("{}/api/chat", host.trim_end_matches('/')), &body, key)?;
     let (mut content, mut calls, mut prompt, mut total) = (String::new(), Vec::new(), 0, 0);
     let mut usage = crate::usage::Calls::default();
@@ -525,6 +543,8 @@ fn explain(p: &Provider, e: Error) -> Error {
 #[allow(clippy::too_many_arguments)]
 fn chat_raw(p: &Provider, model: &str, messages: &[Value], tools: &[Value], think: &str, ctx: usize,
             keep_alive: &str, on: &mut dyn FnMut(bool, &str) -> bool) -> Result<Reply, Error> {
+    let clean = strip_meta(messages);
+    let messages = clean.as_slice();
     if p.kind == Kind::ChatGPT {
         return crate::chatgpt::chat(model, messages, tools, think, on);
     }
@@ -656,5 +676,23 @@ mod image_tests {
         let b = &out[0]["content"];
         assert_eq!(b[0]["type"], "text");
         assert_eq!(b[1], json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}}));
+    }
+
+    #[test]
+    fn btw_key_is_stripped_for_all_backends() {
+        let msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "[side chat, for context only — no reply needed]\nQ: x\nA: y",
+                   "btw": {"title": "btw: test · 1 question"}}),
+        ];
+        let ol = ollama_body("qwen3", &msgs, &[], "", 8192, "5m");
+        assert!(ol["messages"][1].get("btw").is_none(), "ollama: {ol}");
+        assert_eq!(ol["messages"][1]["content"], msgs[1]["content"]);
+        let oa = to_openai(&msgs);
+        assert!(oa[1].get("btw").is_none(), "openai: {oa:?}");
+        assert_eq!(oa[1]["content"], msgs[1]["content"]);
+        let (_, an) = to_anthropic(&msgs);
+        assert!(an[0].get("btw").is_none(), "anthropic: {an:?}");
+        assert_eq!(an[0]["content"][0]["text"], msgs[1]["content"]);
     }
 }

@@ -25,6 +25,7 @@ const FRAME: Duration = std::time::Duration::from_millis(16);
 pub enum Ui {
     Hub(String, Event),
     Term(TermEvent),
+    Side(u64, engine::SideEv),
 }
 
 const GRID_MAX: usize = 4;
@@ -56,14 +57,17 @@ const HELP: &str = "/new <name> [profile]  new session (Ctrl+N: instant, auto-na
 /memory [open|edit|forget <name>]  what qh remembers about you and this project (memory = false turns it off)
 /tier                  how the context window was sized to your GPU
 /context [64k|auto]    set this model's context limit, to find its sweet spot
+/btw [question]    side chat on a message; it isn't added to the main chat
 /mode [ask|auto-edit|auto|plan] (Shift+Tab)  /role [text]  /think  /tokens  /compact  /clear  /profile [name]
 /docs (guide in your browser)  /update (newest qh)  /undo  /diff  /ask-other [model] [question]  /allow [pattern]  /sandbox  /tasks [stop <id>]  /sessions  /commands (your own /name prompts)  /mcp (servers)
-Shift+←/→ (or Alt+←/→, Alt+1..9) switch tabs · Shift+↑/↓ or PgUp/PgDn scroll · Option+←/→ a word · Ctrl+O open last tool · Ctrl+R replies only · Ctrl+L log · Esc interrupt · Ctrl+Q quit";
+Shift+←/→ (or Alt+←/→, Alt+1..9) switch tabs · Shift+↑/↓ or PgUp/PgDn scroll · Option+←/→ a word · Ctrl+O open last tool · Ctrl+R replies only · Ctrl+L log · Esc interrupt · Ctrl+Q quit
+Ctrl+Y  side chat (again: switch focus) · Ctrl+F  keep side chat in main";
 
 
 /// What the `/` autocomplete offers; custom commands are added from .qh/commands.
-const COMMANDS: [(&str, &str); 47] = [
+const COMMANDS: [(&str, &str); 48] = [
     ("/memory", "what qh remembers: list, open, edit, forget"),
+    ("/btw", "side chat on a message; it isn't added to the main chat"),
     ("/model", "pick this tab's model"), ("/provider", "connect providers: sign in, keys"),
     ("/new", "new session tab"), ("/worktree", "this tab in its own git worktree"),
     ("/merge", "merge this worktree tab back (diff first)"), ("/merge --discard", "remove this worktree and its branch"),
@@ -132,6 +136,7 @@ const SUBCOMMANDS: &[(&str, &str)] = &[
     ("/cwd <folder>", "change this tab's working folder"),
     ("/allow <pattern>", "auto-approve matching tool calls, e.g. bash:cargo *"),
     ("/role <text>", "tell this tab what it's for"),
+    ("/btw <question>", "side chat on a message; it isn't added to the main chat"),
 ];
 
 /// Prompt templates as markdown files; a project's own override the user's global ones.
@@ -173,6 +178,7 @@ enum Item {
     Cmd(String), // a /command as typed, so its answer has context
     Err(String),
     Tool { title: String, args: String, result: String, open: bool },
+    Side { title: String, body: String, open: bool },
 }
 
 #[derive(Default)]
@@ -202,10 +208,85 @@ struct Confirm {
     warn: String, // another session's files this would touch
 }
 
+const SIDE_FORK_PREFIX: &str = "[side chat, for context only — no reply needed]\n";
+
+struct SidePane {
+    id: u64,
+    tab: String,
+    anchor: String,
+    msgs: Vec<Value>,
+    view: View,
+    input: Vec<char>,
+    cur: usize,
+    running: bool,
+    waiting: bool,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    focused: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BtwArg<'a> {
+    Pick,
+    Index(usize),
+    Ask(&'a str),
+}
+
+fn parse_btw(arg: &str) -> BtwArg<'_> {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        BtwArg::Pick
+    } else if let Some(rest) = arg.strip_prefix('@') {
+        match rest.trim().parse::<usize>() {
+            Ok(n) => BtwArg::Index(n),
+            Err(_) => BtwArg::Ask(arg),
+        }
+    } else {
+        BtwArg::Ask(arg)
+    }
+}
+
+fn first_line(s: &str) -> &str {
+    s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim()
+}
+
+/// Side questions and their final replies only (tool output omitted), capped at 6000 chars.
+fn format_side_qa(items: &VecDeque<Item>) -> (usize, String) {
+    let mut pairs: Vec<(String, String)> = vec![];
+    for it in items {
+        match it {
+            Item::User(q) => pairs.push((q.clone(), String::new())),
+            Item::Reply(a) if !a.trim().is_empty() => {
+                if let Some(last) = pairs.last_mut() {
+                    last.1 = a.clone();
+                }
+            }
+            _ => {}
+        }
+    }
+    let k = pairs.len();
+    let mut out = String::new();
+    for (i, (q, a)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push_str("\n\n");
+        }
+        out.push_str("Q: ");
+        out.push_str(q.trim());
+        if !a.trim().is_empty() {
+            out.push_str("\nA: ");
+            out.push_str(a.trim());
+        }
+    }
+    (k, out.chars().take(6000).collect())
+}
+
 struct App {
     project: std::path::PathBuf, // the project on screen; tabs of other projects keep running unseen
     hub: Arc<Hub>,
+    tx: Option<Sender<Ui>>,
     views: HashMap<String, View>,
+    side: Option<SidePane>,
+    next_side_id: u64,
+    side_rect: Rect,
     active: String,
     grid: bool,
     recent: Vec<String>,
@@ -452,6 +533,7 @@ pub fn run(hub: Arc<Hub>, tx: Sender<Ui>, rx: Receiver<Ui>) -> std::io::Result<(
     if hub.cfg.mouse {
         let _ = execute!(std::io::stdout(), event::EnableMouseCapture);
     }
+    let side_tx = tx.clone();
     std::thread::spawn(move || loop {
         // paused while a terminal step (team setup) owns stdin, or it would eat the user's keys
         if KEYS_PAUSED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -468,6 +550,7 @@ pub fn run(hub: Arc<Hub>, tx: Sender<Ui>, rx: Receiver<Ui>) -> std::io::Result<(
         }
     });
     let mut app = App::blank(hub.clone());
+    app.tx = Some(side_tx);
     for n in hub.names() {
         app.load_view(&n);
     }
@@ -684,7 +767,7 @@ fn short_path(p: &str) -> String {
 }
 
 /// One readable line per tool call: the argument that matters, not raw JSON.
-fn tool_title(tool: &str, a: &Value) -> String {
+pub fn tool_title(tool: &str, a: &Value) -> String {
     let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
     let one = |t: String, n: usize| clip(t.lines().next().unwrap_or(""), n);
     let size = |n: usize| if n >= 1000 { format!("{:.1}k chars", n as f64 / 1000.0) } else { format!("{n} chars") };
@@ -761,7 +844,8 @@ impl App {
     fn blank(hub: Arc<Hub>) -> App {
         App {
             project: std::path::PathBuf::new(),
-            hub, views: HashMap::new(), active: String::new(), grid: false, recent: vec![],
+            hub, tx: None, views: HashMap::new(), side: None, next_side_id: 0, side_rect: Rect::default(),
+            active: String::new(), grid: false, recent: vec![],
             log: VecDeque::new(), show_log: false, replies: false, input: vec![], cur: 0, chips: vec![], hist: vec![], hist_i: 0,
             confirms: VecDeque::new(), picker: None, secret: None, map: None,
             tab_hits: vec![], body: Rect::default(), picker_rows: None, quit: false, sugg_sel: 0, team_view: None, tick_seen: 0, tick_at: Instant::now(), outside: None,
@@ -783,7 +867,17 @@ impl App {
         let mut v = View::default();
         for x in &shown[shown.len().saturating_sub(10)..] {
             let c = context::content(x);
-            v.push(if context::role(x) == "user" { Item::User(clip(c, 500)) } else { Item::Reply(c.to_string()) });
+            if context::role(x) == "user" {
+                if let Some(btw) = x.get("btw").filter(|b| !b.is_null()) {
+                    let title = btw["title"].as_str().unwrap_or("btw").to_string();
+                    let body = c.strip_prefix(SIDE_FORK_PREFIX).unwrap_or(c).to_string();
+                    v.push(Item::Side { title, body, open: false });
+                } else {
+                    v.push(Item::User(clip(c, 500)));
+                }
+            } else {
+                v.push(Item::Reply(c.to_string()));
+            }
         }
         drop(msgs);
         self.views.insert(name.to_string(), v);
@@ -821,6 +915,9 @@ impl App {
 
     fn set_active(&mut self, name: &str) {
         let Some(m) = self.hub.get(name) else { return };
+        if self.side.as_ref().is_some_and(|s| s.tab != name) {
+            self.close_side();
+        }
         let root = crate::teamview::project_root(&m.cwd());
         if root != self.project {
             // the team room and status bar follow the project on screen
@@ -853,12 +950,20 @@ impl App {
     fn handle(&mut self, ui: Ui) {
         match ui {
             Ui::Hub(name, ev) => self.hub_event(name, ev),
+            Ui::Side(id, ev) => self.side_event(id, ev),
             Ui::Term(TermEvent::Key(k)) if k.kind != KeyEventKind::Release => self.key(k),
             Ui::Term(TermEvent::Mouse(ev)) => self.mouse(ev),
             Ui::Term(TermEvent::Paste(s)) => {
                 // keys go to the room while it's open, and so does a paste: its open box, or nowhere
                 if let Some(tv) = self.team_view.as_mut() {
                     tv.paste(&s);
+                    return;
+                }
+                if let Some(side) = self.side.as_mut().filter(|side| side.focused && self.picker.is_none() && self.map.is_none()) {
+                    for c in s.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }) {
+                        side.input.insert(side.cur, c);
+                        side.cur += 1;
+                    }
                     return;
                 }
                 let cwd = self.hub.get(&self.active).map(|m| m.cwd()).unwrap_or_default();
@@ -971,6 +1076,257 @@ impl App {
                 self.note(&name, format!("{verb}: {what} ({scope}) · /memory"))
             }
             Event::Changed => self.retake_teams(),
+        }
+    }
+
+    fn side_event(&mut self, id: u64, ev: engine::SideEv) {
+        let Some(s) = self.side.as_mut().filter(|s| s.id == id) else { return };
+        match ev {
+            engine::SideEv::Token(t) => {
+                s.waiting = false;
+                let streaming = s.view.streaming;
+                match s.view.items.iter_mut().rev().find(|i| matches!(i, Item::Reply(_))) {
+                    Some(Item::Reply(r)) if streaming => r.push_str(&t),
+                    _ => {
+                        s.view.push(Item::Reply(t));
+                        s.view.streaming = true;
+                    }
+                }
+            }
+            engine::SideEv::Tool { mut title, args, result } => {
+                s.waiting = false;
+                s.view.streaming = false;
+                let first = clip(result.lines().next().unwrap_or(""), 100);
+                if !first.is_empty() {
+                    title.push_str(&format!("  → {first}"));
+                }
+                let res = if result.is_empty() { " ".into() } else { clip(&result, 4000) };
+                s.view.push(Item::Tool { title, args, result: res, open: false });
+            }
+            engine::SideEv::Waiting => s.waiting = true,
+            engine::SideEv::Err(e) => {
+                s.waiting = false;
+                s.view.streaming = false;
+                s.view.push(Item::Err(e));
+            }
+            engine::SideEv::Done(msgs) => {
+                s.msgs = msgs;
+                s.running = false;
+                s.waiting = false;
+                s.view.streaming = false;
+            }
+        }
+    }
+
+    fn open_btw_picker(&mut self) {
+        let a = self.active.clone();
+        let all: Vec<(String, String, String)> = self.views.get(&a).map(|v| {
+            v.items.iter().enumerate().rev().filter_map(|(i, it)| {
+                let (text, group) = match it {
+                    Item::User(s) if !s.trim().is_empty() => (s.as_str(), "you"),
+                    Item::Reply(s) if !s.trim().is_empty() => (s.as_str(), "reply"),
+                    _ => return None,
+                };
+                Some((format!("@{i}"), clip(first_line(text), 70), group.to_string()))
+            }).take(40).collect()
+        }).unwrap_or_default();
+        if all.is_empty() {
+            return self.note(&a, "nothing in this chat yet for a side chat");
+        }
+        self.picker = Some(Picker { title: "side chat on…", cmd: "/btw".into(), all, filter: String::new(), sel: 0, cur: String::new() });
+    }
+
+    fn open_side(&mut self, anchor_text: String, initial: Option<&str>) {
+        let a = self.active.clone();
+        let Some(m) = self.hub.get(&a) else { return };
+        let mut msgs = lock(&m.msgs).clone();
+        engine::repair(&mut msgs);
+        let quoted: String = anchor_text.chars().take(4000).collect();
+        msgs.push(json!({
+            "role": "user",
+            "content": format!(
+                "[side chat] The user is asking a side question about this earlier message. \
+                Answer it; you only have read-only tools here and nothing you say is added to the main chat.\n\n> {quoted}"
+            )
+        }));
+        self.next_side_id += 1;
+        let id = self.next_side_id;
+        self.side = Some(SidePane {
+            id,
+            tab: a,
+            anchor: clean(first_line(&anchor_text)),
+            msgs,
+            view: View::default(),
+            input: vec![],
+            cur: 0,
+            running: false,
+            waiting: false,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            focused: true,
+        });
+        if let Some(q) = initial {
+            self.send_side(q.to_string());
+        }
+    }
+
+    fn send_side(&mut self, line: String) {
+        let line = line.trim().to_string();
+        if line.is_empty() {
+            return;
+        }
+        let Some(s) = self.side.as_mut() else { return };
+        if s.running {
+            return;
+        }
+        let Some(m) = self.hub.get(&s.tab) else { return };
+        s.view.scroll = 0;
+        s.view.push(Item::User(line.clone()));
+        s.msgs.push(json!({"role": "user", "content": line}));
+        let Some(tx) = self.tx.clone() else { return };
+        s.running = true;
+        s.waiting = false;
+        s.cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        let (hub, mut msgs, cancel, id) = (self.hub.clone(), s.msgs.clone(), s.cancel.clone(), s.id);
+        std::thread::Builder::new().name("qh-side".into()).spawn(move || {
+            engine::side_turn(&hub, &m, &mut msgs, &cancel, |ev| {
+                let _ = tx.send(Ui::Side(id, ev));
+            });
+        }).expect("spawn side thread");
+    }
+
+    fn close_side(&mut self) {
+        if let Some(s) = self.side.take() {
+            s.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn fork_side(&mut self) {
+        let Some(s) = self.side.take() else { return };
+        s.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (k, body) = format_side_qa(&s.view.items);
+        if k == 0 {
+            return;
+        }
+        let anchor = if s.anchor.is_empty() { "chat".into() } else { clip(&s.anchor, 50) };
+        let title = format!("btw: {anchor} · {k} question{}", if k == 1 { "" } else { "s" });
+        self.view(&s.tab).push(Item::Side { title: title.clone(), body: body.clone(), open: false });
+        if let Some(m) = self.hub.get(&s.tab) {
+            let msg = json!({
+                "role": "user",
+                "content": format!("{SIDE_FORK_PREFIX}{body}"),
+                "btw": {"title": title},
+            });
+            self.hub.push_context(&m, msg);
+        }
+    }
+
+    fn side_key(&mut self, k: KeyEvent) {
+        let (ctrl, alt, shift) = (k.modifiers.contains(Mods::CONTROL), k.modifiers.contains(Mods::ALT), k.modifiers.contains(Mods::SHIFT));
+        match k.code {
+            KeyCode::Char('q') | KeyCode::Char('c') if ctrl => {
+                self.close_side();
+                self.quit = true;
+            }
+            KeyCode::Char('y') if ctrl => {
+                if let Some(s) = self.side.as_mut() {
+                    s.focused = false;
+                }
+            }
+            KeyCode::Char('f') if ctrl => self.fork_side(),
+            KeyCode::Esc => {
+                let cancel_only = self.side.as_ref()
+                    .is_some_and(|s| s.running && !s.cancel.swap(true, std::sync::atomic::Ordering::Relaxed));
+                if !cancel_only {
+                    self.close_side();
+                }
+            }
+            KeyCode::Char('o') if ctrl => {
+                if let Some(s) = self.side.as_mut() {
+                    if let Some(Item::Tool { open, .. }) = s.view.items.iter_mut().rev().find(|i| matches!(i, Item::Tool { .. })) {
+                        *open = !*open;
+                    }
+                }
+            }
+            KeyCode::Char('u') if ctrl => {
+                if let Some(s) = self.side.as_mut() {
+                    s.input.drain(..s.cur);
+                    s.cur = 0;
+                }
+            }
+            KeyCode::Char('a') if ctrl => {
+                if let Some(s) = self.side.as_mut() { s.cur = 0; }
+            }
+            KeyCode::Char('e') if ctrl => {
+                if let Some(s) = self.side.as_mut() { s.cur = s.input.len(); }
+            }
+            KeyCode::Char('b') if alt => {
+                if let Some(s) = self.side.as_mut() { s.cur = word_left(&s.input, s.cur); }
+            }
+            KeyCode::Char('f') if alt => {
+                if let Some(s) = self.side.as_mut() { s.cur = word_right(&s.input, s.cur); }
+            }
+            KeyCode::Up | KeyCode::Down if shift => {
+                if let Some(s) = self.side.as_mut() {
+                    s.view.scroll = if k.code == KeyCode::Up { s.view.scroll + 3 } else { s.view.scroll.saturating_sub(3) };
+                }
+            }
+            KeyCode::PageUp => {
+                if let Some(s) = self.side.as_mut() { s.view.scroll += 15; }
+            }
+            KeyCode::PageDown => {
+                if let Some(s) = self.side.as_mut() { s.view.scroll = s.view.scroll.saturating_sub(15); }
+            }
+            KeyCode::Enter => {
+                let line = match self.side.as_mut() {
+                    Some(s) if s.running => {
+                        if !matches!(s.view.items.back(), Some(Item::Note(t)) if t.starts_with("wait")) {
+                            s.view.push(Item::Note("wait for the reply to finish (Esc cancels)".into()));
+                        }
+                        return;
+                    }
+                    Some(s) => {
+                        let line: String = s.input.drain(..).collect();
+                        s.cur = 0;
+                        line
+                    }
+                    None => return,
+                };
+                self.send_side(line);
+            }
+            KeyCode::Backspace => {
+                if let Some(s) = self.side.as_mut() {
+                    if s.cur > 0 {
+                        s.cur -= 1;
+                        s.input.remove(s.cur);
+                    }
+                }
+            }
+            KeyCode::Delete => {
+                if let Some(s) = self.side.as_mut() {
+                    if s.cur < s.input.len() {
+                        s.input.remove(s.cur);
+                    }
+                }
+            }
+            KeyCode::Left if !ctrl && !alt && !shift => {
+                if let Some(s) = self.side.as_mut() { s.cur = s.cur.saturating_sub(1); }
+            }
+            KeyCode::Right if !ctrl && !alt && !shift => {
+                if let Some(s) = self.side.as_mut() { s.cur = (s.cur + 1).min(s.input.len()); }
+            }
+            KeyCode::Home => {
+                if let Some(s) = self.side.as_mut() { s.cur = 0; }
+            }
+            KeyCode::End => {
+                if let Some(s) = self.side.as_mut() { s.cur = s.input.len(); }
+            }
+            KeyCode::Char(c) if ctrl == alt => {
+                if let Some(s) = self.side.as_mut() {
+                    s.input.insert(s.cur, c);
+                    s.cur += 1;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1121,6 +1477,10 @@ impl App {
             }
             return;
         }
+        if self.side.as_ref().is_some_and(|s| s.focused) {
+            self.side_key(k);
+            return;
+        }
         let (ctrl, alt, shift) = (k.modifiers.contains(Mods::CONTROL), k.modifiers.contains(Mods::ALT), k.modifiers.contains(Mods::SHIFT));
         // `/` autocomplete: ↑↓ choose, Tab fills in, Enter runs the highlighted command
         let sugg = self.suggestions();
@@ -1155,7 +1515,17 @@ impl App {
             self.sugg_sel = 0;
         }
         match k.code {
-            KeyCode::Char('q') | KeyCode::Char('c') if ctrl => self.quit = true,
+            KeyCode::Char('q') | KeyCode::Char('c') if ctrl => {
+                self.close_side();
+                self.quit = true;
+            }
+            KeyCode::Char('y') if ctrl => {
+                if let Some(s) = self.side.as_mut() {
+                    s.focused = true;
+                } else {
+                    self.open_btw_picker();
+                }
+            }
             KeyCode::Char('n') if ctrl => {
                 let names = self.hub.names();
                 let n = (2..).map(|i| format!("s{i}")).find(|n| !names.contains(n)).unwrap();
@@ -1177,7 +1547,8 @@ impl App {
             KeyCode::Char('r') if ctrl => self.replies = !self.replies,
             KeyCode::Char('o') if ctrl => {
                 let a = self.active.clone();
-                if let Some(Item::Tool { open, .. }) = self.view(&a).items.iter_mut().rev().find(|i| matches!(i, Item::Tool { .. })) {
+                if let Some(Item::Tool { open, .. } | Item::Side { open, .. }) =
+                    self.view(&a).items.iter_mut().rev().find(|i| matches!(i, Item::Tool { .. } | Item::Side { .. })) {
                     *open = !*open;
                 }
             }
@@ -1478,6 +1849,9 @@ impl App {
                 if self.hub.names().len() == 1 {
                     return self.err(&a, "can't close the last session; Ctrl+Q quits");
                 }
+                if self.side.as_ref().is_some_and(|s| s.tab == a) {
+                    self.close_side();
+                }
                 let names = self.tabs();
                 let i = names.iter().position(|n| *n == a).unwrap_or(0);
                 self.hub.close(&a);
@@ -1551,6 +1925,9 @@ impl App {
             }
             "/clear" | "/profile" if busy => self.err(&a, "busy: wait for the turn to end or press Esc"),
             "/clear" => {
+                if self.side.as_ref().is_some_and(|s| s.tab == a) {
+                    self.close_side();
+                }
                 self.hub.reset(&m, None);
                 self.views.insert(a.clone(), View::default());
                 self.note(&a, "new session");
@@ -1559,6 +1936,9 @@ impl App {
                 if !arg.is_empty() {
                     if !tools::PROFILES.contains(&arg) {
                         return self.err(&a, format!("unknown profile, choose: {}", tools::PROFILES.join(", ")));
+                    }
+                    if self.side.as_ref().is_some_and(|s| s.tab == a) {
+                        self.close_side();
                     }
                     self.hub.reset(&m, Some(arg));
                     self.views.insert(a.clone(), View::default());
@@ -1694,6 +2074,36 @@ impl App {
                             (p.name.clone(), format!("{:<14}{state}", p.name))
                         }).collect();
                         self.picker = Some(picker("providers", "/provider connect", all));
+                    }
+                }
+            }
+            "/btw" => {
+                if let Some(s) = self.side.as_mut() {
+                    s.focused = true;
+                    return;
+                }
+                match parse_btw(arg) {
+                    BtwArg::Pick => self.open_btw_picker(),
+                    BtwArg::Index(n) => {
+                        let Some(text) = self.views.get(&a).and_then(|v| v.items.get(n)).and_then(|i| match i {
+                            Item::User(s) | Item::Reply(s) => Some(s.clone()),
+                            _ => None,
+                        }) else {
+                            return self.err(&a, "no such message for side chat");
+                        };
+                        self.open_side(text, None);
+                    }
+                    BtwArg::Ask(q) => {
+                        let text = self.views.get(&a).and_then(|v| {
+                            v.items.iter().rev().find_map(|i| match i {
+                                Item::Reply(s) if !s.trim().is_empty() => Some(s.clone()),
+                                _ => None,
+                            }).or_else(|| v.items.iter().rev().find_map(|i| match i {
+                                Item::User(s) if !s.trim().is_empty() => Some(s.clone()),
+                                _ => None,
+                            }))
+                        }).unwrap_or_default();
+                        self.open_side(text, Some(q));
                     }
                 }
             }
@@ -2318,7 +2728,10 @@ $ARGUMENTS is replaced by what you type after the command".into()
         ]).areas(f.area());
         self.tab_hits = self.draw_tabs(f, tabs);
         self.body = body;
-        let panes = if self.show_log {
+        let (panes, side_area) = if self.side.is_some() && self.team_view.is_none() && self.map.is_none() {
+            let [p, s] = Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)]).areas(body);
+            (p, Some(s))
+        } else if self.show_log {
             let [p, l] = Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)]).areas(body);
             let block = Block::bordered().title(" message log ").border_style(Style::new().fg(theme::dim()));
             let inner = block.inner(l);
@@ -2326,10 +2739,11 @@ $ARGUMENTS is replaced by what you type after the command".into()
             let lines: Vec<Line> = self.log.iter().map(|s| Line::raw(s.as_str())).collect();
             let skip = lines.len().saturating_sub(inner.height as usize);
             f.render_widget(Paragraph::new(lines[skip..].to_vec()).wrap(ratatui::widgets::Wrap { trim: false }), inner);
-            p
+            (p, None)
         } else {
-            body
+            (body, None)
         };
+        self.side_rect = side_area.unwrap_or_default();
         let shown = self.shown();
         if let Some(mut tv) = self.team_view.take() {
             let cwd = self.hub.get(&self.active).map(|m| m.cwd()).unwrap_or_default();
@@ -2352,9 +2766,14 @@ $ARGUMENTS is replaced by what you type after the command".into()
             let a = self.active.clone();
             self.draw_pane(f, &a, panes);
         }
+        if let Some(area) = side_area {
+            self.draw_side(f, area);
+        }
         f.render_widget(Paragraph::new(self.status_line()).style(Style::new().fg(theme::dim())), status);
+        let side_focused = side_area.is_some() && self.side.as_ref().is_some_and(|s| s.focused);
         let prompt = "› ";
-        let pc = if self.in_team_space() { theme::ink() } else { theme::orange() };
+        let pc = if side_focused { theme::dim() } else if self.in_team_space() { theme::ink() } else { theme::orange() };
+        let text_st = if side_focused { Style::new().fg(theme::dim()) } else { Style::new() };
         // what the active session is doing, on the input box where the eye already is
         let doing = self.hub.get(&self.active).and_then(|m| match m.status() {
             "working" if m.thinking.load(std::sync::atomic::Ordering::Relaxed) => Some(" ✻ thinking… "),
@@ -2363,7 +2782,7 @@ $ARGUMENTS is replaced by what you type after the command".into()
         });
         let mut input_block = Block::new().borders(Borders::TOP | Borders::BOTTOM).border_style(theme::fg(theme::line()));
         if let Some(d) = doing {
-            input_block = input_block.title(Span::styled(d, Style::new().fg(theme::orange())));
+            input_block = input_block.title(Span::styled(d, Style::new().fg(if side_focused { theme::dim() } else { theme::orange() })));
         }
         let input = input_block.inner(input_box);
         // an API key being typed is never drawn
@@ -2382,19 +2801,19 @@ $ARGUMENTS is replaced by what you type after the command".into()
             .map(|(i, c)| format!("[image {}: {}] ", i + 1, crate::image::size(crate::image::bytes_of(c)))).collect();
         let cx = cx + chips.len();
         let line = if !chips.is_empty() {
-            Line::from(vec![Span::styled(prompt, Style::new().fg(pc)), Span::styled(chips, Style::new().fg(theme::orange())), Span::raw(shown_text)])
+            Line::from(vec![Span::styled(prompt, Style::new().fg(pc)), Span::styled(chips, Style::new().fg(if side_focused { theme::dim() } else { theme::orange() })), Span::styled(shown_text, text_st)])
         } else if self.input.is_empty() {
             Line::from(vec![Span::styled(prompt, Style::new().fg(pc)), Span::styled(match &self.secret {
                 Some(p) => format!("API key for {p} (hidden, Esc cancels)"),
                 None => "message, /help, @file to attach".into(),
             }, Style::new().fg(theme::dim()))])
         } else {
-            Line::from(vec![Span::styled(prompt, Style::new().fg(pc)), Span::raw(shown_text)])
+            Line::from(vec![Span::styled(prompt, Style::new().fg(pc)), Span::styled(shown_text, text_st)])
         };
         // keys go to the team screen while it's open: a prompt and cursor would say they don't
         if self.team_view.is_none() { f.render_widget(Paragraph::new(line), input) }
         f.render_widget(input_block, input_box);
-        if self.team_view.is_none() { f.set_cursor_position((input.x + 2 + cx as u16, input.y)) }
+        if self.team_view.is_none() && !side_focused { f.set_cursor_position((input.x + 2 + cx as u16, input.y)) }
         // three hints for the moment; ⌃K has everything else
         let working = self.hub.get(&self.active).is_some_and(|m| matches!(m.status(), "working" | "waiting-model"));
         let hints = if working {
@@ -2416,7 +2835,7 @@ $ARGUMENTS is replaced by what you type after the command".into()
             None => foot,
         };
         f.render_widget(Paragraph::new(hints).style(Style::new().fg(theme::dim())), foot);
-        let sugg = self.suggestions();
+        let sugg = if side_focused { vec![] } else { self.suggestions() };
         if !sugg.is_empty() && self.picker.is_none() {
             let rows = sugg.len().min(12) as u16;
             let pad = sugg.iter().map(|(c, _)| c.chars().count()).max().unwrap_or(14).max(14);
@@ -2511,9 +2930,18 @@ $ARGUMENTS is replaced by what you type after the command".into()
                     // the wheel moves through the team screen, not the chat hidden behind it
                     self.key(KeyEvent::new(if up { KeyCode::Up } else { KeyCode::Down }, Mods::NONE));
                 } else if self.map.is_none() {
-                    let a = self.active.clone();
-                    let v = self.view(&a);
-                    v.scroll = if up { v.scroll + 3 } else { v.scroll.saturating_sub(3) };
+                    let in_side = self.side_rect.width > 0
+                        && col >= self.side_rect.x && col < self.side_rect.right()
+                        && row >= self.side_rect.y && row < self.side_rect.bottom();
+                    if in_side {
+                        if let Some(s) = self.side.as_mut() {
+                            s.view.scroll = if up { s.view.scroll + 3 } else { s.view.scroll.saturating_sub(3) };
+                        }
+                    } else {
+                        let a = self.active.clone();
+                        let v = self.view(&a);
+                        v.scroll = if up { v.scroll + 3 } else { v.scroll.saturating_sub(3) };
+                    }
                 }
             }
             K::Down(MouseButton::Left) if self.picker.is_none() && self.team_view.as_mut().is_some_and(|tv| tv.click(col, row)) => {}
@@ -2547,6 +2975,12 @@ $ARGUMENTS is replaced by what you type after the command".into()
                 if row == 0 {
                     if let Some((_, _, n)) = self.tab_hits.iter().find(|(a, b, _)| col >= *a && col < *b).cloned() {
                         if n == MAP_TAB { self.open_map() } else { self.team_view = None; self.set_active(&n) }
+                    }
+                } else if self.side_rect.width > 0 {
+                    let in_side = col >= self.side_rect.x && col < self.side_rect.right()
+                        && row >= self.side_rect.y && row < self.side_rect.bottom();
+                    if let Some(s) = self.side.as_mut() {
+                        s.focused = in_side;
                     }
                 }
             }
@@ -2879,44 +3313,121 @@ then it's `git push -u origin {branch}` and `gh pr create --fill`.");
     }
 
     fn draw_chat(&mut self, f: &mut Frame, name: &str, area: Rect) {
-        // long lines are hard to read on a wide screen
-        let width = area.width.saturating_sub(2).clamp(10, MAX_LINE) as usize;
-        let h = area.height as usize;
         let replies = self.replies;
         let v = self.views.entry(name.to_string()).or_default();
-        let need = h + v.scroll;
-        let mut lines: Vec<Line<'static>> = vec![];
-        let mut steps = 0; // tool calls folded away since the last item shown
-        for (i, it) in v.items.iter().enumerate().rev() {
-            if replies && matches!(it, Item::Tool { .. }) {
-                steps += 1;
-                if i > 0 {
-                    continue;
-                }
-            }
-            let mut ls = if replies && matches!(it, Item::Tool { .. }) { vec![] } else { item_lines(it, width, need - lines.len()) };
-            if steps > 0 {
-                let s = if steps == 1 { "" } else { "s" };
-                ls.push(Line::styled(format!("  · {steps} step{s}"), Style::new().fg(theme::dim())));
-                steps = 0;
-            }
-            ls.append(&mut lines);
-            lines = ls;
-            if lines.len() >= need {
-                break;
+        draw_view(f, v, area, replies);
+    }
+
+    fn draw_side(&mut self, f: &mut Frame, area: Rect) {
+        let Some(s) = self.side.as_mut() else { return };
+        let status = if s.waiting { "waiting for GPU…" } else if s.running { "working…" } else { "idle" };
+        let avail = (area.width as usize).saturating_sub(status.chars().count() + 12).clamp(6, 40);
+        let anchor = if s.anchor.is_empty() { "chat".into() } else { clip(&s.anchor, avail) };
+        let title = format!(" btw · {anchor} · {status} ");
+        let tst = if s.focused { theme::bold(theme::ink()) } else { theme::fg(theme::dim()) };
+        let block = Block::new().borders(Borders::TOP | Borders::LEFT)
+            .border_style(theme::fg(theme::line()))
+            .title(Span::styled(title, tst));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        if inner.height < 5 || inner.width < 4 {
+            return;
+        }
+        let [chat, input_box, hint] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(3),
+            Constraint::Length(1),
+        ]).areas(inner);
+        draw_view(f, &mut s.view, chat, false);
+        let doing = if s.waiting {
+            Some(" … waiting for GPU ")
+        } else if s.running {
+            Some(" … working ")
+        } else {
+            None
+        };
+        let mut ib = Block::new().borders(Borders::TOP | Borders::BOTTOM).border_style(theme::fg(theme::line()));
+        if let Some(d) = doing {
+            ib = ib.title(Span::styled(d, Style::new().fg(if s.focused { theme::orange() } else { theme::dim() })));
+        }
+        let input = ib.inner(input_box);
+        let pc = if s.focused { theme::orange() } else { theme::dim() };
+        let text_st = if s.focused { Style::new() } else { Style::new().fg(theme::dim()) };
+        let text: String = s.input.iter().collect();
+        let before: usize = s.input[..s.cur].iter().map(|c| c.width().unwrap_or(0)).sum();
+        let w = input.width.saturating_sub(3) as usize;
+        let (shown_text, cx) = if before > w {
+            let skip = before - w;
+            let mut acc = 0;
+            let t: String = text.chars().skip_while(|c| { acc += c.width().unwrap_or(0); acc <= skip }).collect();
+            (t, w)
+        } else {
+            (text, before)
+        };
+        let line = if s.input.is_empty() {
+            Line::from(vec![
+                Span::styled("› ", Style::new().fg(pc)),
+                Span::styled("ask about this message…", Style::new().fg(theme::dim())),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("› ", Style::new().fg(pc)),
+                Span::styled(shown_text, text_st),
+            ])
+        };
+        f.render_widget(Paragraph::new(line), input);
+        f.render_widget(ib, input_box);
+        if s.focused && input.width > 2 {
+            let cur_x = (input.x + 2 + cx as u16).min(input.right().saturating_sub(1));
+            f.set_cursor_position((cur_x, input.y));
+        }
+        f.render_widget(
+            Paragraph::new("Ctrl+Y switch · Esc close · Ctrl+F keep in main").style(Style::new().fg(theme::dim())),
+            hint,
+        );
+    }
+}
+
+fn draw_view(f: &mut Frame, v: &mut View, area: Rect, replies: bool) {
+    if area.height == 0 || area.width < 3 {
+        return;
+    }
+    // long lines are hard to read on a wide screen
+    let width = area.width.saturating_sub(2).clamp(1, MAX_LINE) as usize;
+    let h = area.height as usize;
+    let need = h + v.scroll;
+    let mut lines: Vec<Line<'static>> = vec![];
+    let mut steps = 0; // tool calls folded away since the last item shown
+    for (i, it) in v.items.iter().enumerate().rev() {
+        if replies && matches!(it, Item::Tool { .. }) {
+            steps += 1;
+            if i > 0 {
+                continue;
             }
         }
-        let total = lines.len();
-        v.scroll = v.scroll.min(total.saturating_sub(h));
-        let end = total - v.scroll;
-        let start = end.saturating_sub(h);
-        let inner = Rect { x: area.x + 1, width: area.width.saturating_sub(2), ..area };
-        f.render_widget(Paragraph::new(lines[start..end].to_vec()), inner);
-        if v.scroll > 0 {
-            let tag = format!(" ↓ {} more ", v.scroll);
-            let r = Rect { x: area.right().saturating_sub(tag.len() as u16 + 1), y: area.bottom() - 1, width: tag.len() as u16, height: 1 };
-            f.render_widget(Paragraph::new(tag).style(Style::new().fg(Color::Black).bg(theme::dim())), r);
+        let mut ls = if replies && matches!(it, Item::Tool { .. }) { vec![] } else { item_lines(it, width, need - lines.len()) };
+        if steps > 0 {
+            let s = if steps == 1 { "" } else { "s" };
+            ls.push(Line::styled(format!("  · {steps} step{s}"), Style::new().fg(theme::dim())));
+            steps = 0;
         }
+        ls.append(&mut lines);
+        lines = ls;
+        if lines.len() >= need {
+            break;
+        }
+    }
+    let total = lines.len();
+    v.scroll = v.scroll.min(total.saturating_sub(h));
+    let end = total - v.scroll;
+    let start = end.saturating_sub(h);
+    let inner = Rect { x: area.x + 1, width: area.width.saturating_sub(2), ..area };
+    f.render_widget(Paragraph::new(lines[start..end].to_vec()), inner);
+    if v.scroll > 0 {
+        let tag = format!(" ↓ {} more ", v.scroll);
+        let tw = (tag.chars().count() as u16).min(area.width);
+        let r = Rect { x: area.right().saturating_sub(tw + 1).max(area.x), y: area.bottom() - 1, width: tw, height: 1 };
+        f.render_widget(Paragraph::new(tag).style(Style::new().fg(Color::Black).bg(theme::dim())), r);
     }
 }
 
@@ -2973,6 +3484,15 @@ fn item_lines(it: &Item, w: usize, need: usize) -> Vec<Line<'static>> {
                     let body: Vec<&str> = result.lines().take(40).collect();
                     v.extend(styled(&body.join("\n"), Style::new(), 2));
                 }
+            }
+            v
+        }
+        Item::Side { title, body, open } => {
+            let n = body.lines().count();
+            let size = if *open || n < 2 { String::new() } else { format!(" · {n} lines") };
+            let mut v = styled(&format!("{} {title}{size}", if *open { "▾" } else { "▸" }), Style::new().fg(theme::dim()), 0);
+            if *open {
+                v.extend(styled(body, Style::new(), 2));
             }
             v
         }
@@ -3540,6 +4060,10 @@ impl Remote {
         if app.map.take().is_some() || app.team_view.take().is_some() {
             out.push(json!({"type": "notice", "tab": app.active, "message": "the map and team room aren't drawn in the app yet"}));
         }
+        if app.side.is_some() {
+            app.close_side();
+            out.push(json!({"type": "notice", "tab": app.active, "message": "side chat is only in the terminal UI for now"}));
+        }
         out.push(json!({"type": "active", "tab": app.active}));
         app.quit = false;
         out
@@ -3618,5 +4142,57 @@ mod answered_tests {
         hub.add("mine", None, "", "", None, false, Some(here.clone())).unwrap();
         assert_eq!(super::fallback_session(&hub, &here).map(|m| m.name.clone()).as_deref(), Some("mine"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod btw_tests {
+    use super::*;
+
+    #[test]
+    fn parse_btw_distinguishes_pick_index_and_question() {
+        assert_eq!(parse_btw(""), BtwArg::Pick);
+        assert_eq!(parse_btw("   "), BtwArg::Pick);
+        assert_eq!(parse_btw("@3"), BtwArg::Index(3));
+        assert_eq!(parse_btw(" @12 "), BtwArg::Index(12));
+        assert_eq!(parse_btw("why?"), BtwArg::Ask("why?"));
+        assert_eq!(parse_btw("  why does this work? "), BtwArg::Ask("why does this work?"));
+    }
+
+    #[test]
+    fn load_view_turns_btw_message_into_collapsed_side_item() {
+        let _env = crate::hub::tests::ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("qh-btw-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::env::set_var("QH_STATE_DIR", root.join("state"));
+        let hub = Hub::new(crate::config::load_defaults(), Some(format!("btw-view-{}", std::process::id())), Box::new(|_, _| {}), true);
+        let m = hub.add("main", None, "", "", None, false, Some(root.clone())).unwrap();
+        m.push(json!({"role": "user", "content": "hello"}));
+        m.push(json!({"role": "assistant", "content": "hi there"}));
+        m.push(json!({
+            "role": "user",
+            "content": format!("{SIDE_FORK_PREFIX}Q: why?\nA: because"),
+            "btw": {"title": "btw: hi there · 1 question"}
+        }));
+        let mut app = App::blank(hub);
+        app.load_view("main");
+        let items = &app.views["main"].items;
+        assert_eq!(items.len(), 3);
+        assert!(matches!(&items[0], Item::User(s) if s == "hello"));
+        assert!(matches!(&items[1], Item::Reply(s) if s == "hi there"));
+        match &items[2] {
+            Item::Side { title, body, open } => {
+                assert_eq!(title, "btw: hi there · 1 question");
+                assert_eq!(body, "Q: why?\nA: because");
+                assert!(!open);
+            }
+            _ => panic!("expected Item::Side"),
+        }
+        // Ctrl+O toggles the newest Tool or Side item
+        app.set_active("main");
+        app.key(KeyEvent::new(KeyCode::Char('o'), Mods::CONTROL));
+        assert!(matches!(&app.views["main"].items[2], Item::Side { open: true, .. }));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

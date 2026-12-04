@@ -187,6 +187,9 @@ fn turn(hub: &Arc<Hub>, m: &Arc<Member>, user: &str) -> Result<(String, bool), E
         for f in hub.take_followups(m) {
             m.push(json!({"role": "user", "content": f}));
         }
+        for p in hub.take_pending(m) {
+            m.push(p);
+        }
         if !budget_ok {
             budget_ok = budget_gate(hub, m)?;
         }
@@ -321,7 +324,7 @@ if you're blocked, say what you need.")}));
 
 /// After an interrupt, give every dangling tool call a result so the history
 /// stays valid for the next request.
-fn repair(msgs: &mut Vec<Value>) {
+pub fn repair(msgs: &mut Vec<Value>) {
     let mut pending: Vec<String> = vec![];
     for x in msgs.iter() {
         if role(x) == "assistant" {
@@ -555,6 +558,173 @@ Saying what the code does today is 'PROMISE: no'.")}));
     settle(hub, m);
     let (text, relied, promise) = split_relied(&text);
     (if text.is_empty() { "(no answer)".into() } else { text }, relied, promise)
+}
+
+/// Read-only tools available in a `/btw` side chat (schema-filtered and checked at dispatch).
+pub const SIDE_TOOLS: [&str; 10] = [
+    "read_file", "grep", "find_references", "goto_definition", "hover",
+    "past_sessions", "qh_status", "recall", "web_search", "web_fetch",
+];
+
+/// Events streamed from a `/btw` side turn back to the UI thread.
+pub enum SideEv {
+    Token(String),
+    Tool { title: String, args: String, result: String },
+    Waiting,
+    Err(String),
+    Done(Vec<Value>),
+}
+
+/// Filter a tab's tool schemas down to the side-chat read-only allowlist.
+pub fn side_schemas(all: &[Value]) -> Vec<Value> {
+    all.iter().filter(|t| t["function"]["name"].as_str().is_some_and(|n| SIDE_TOOLS.contains(&n))).cloned().collect()
+}
+
+/// Execute one side-chat tool call: allowlist + sandbox guard (refused, never confirmed) + confined file reads.
+pub(crate) fn side_dispatch(hub: &Arc<Hub>, m: &Arc<Member>, name: &str, args: &Value, cwd: &std::path::Path) -> String {
+    if !SIDE_TOOLS.contains(&name) {
+        return format!("error: {name} isn't available in side chat (read-only tools only)");
+    }
+    if !args.is_object() {
+        return "error: arguments must be a JSON object".into();
+    }
+    let args = match tools::builtin_schema(name) {
+        Some(s) => coerce(args, &s["function"]["parameters"]),
+        None => args.clone(),
+    };
+    let guard_name = if matches!(name, "goto_definition" | "hover") { "read_file" } else { name };
+    if let Some(why) = crate::sandbox::guard(guard_name, &args, cwd, &m.root, &hub.cfg) {
+        return format!("error: not allowed in side chat: it {why}");
+    }
+    // the user's hooks see side-chat calls too: a policy that blocks a tool must hold here as well
+    let input = json!({"event": "pre_tool", "tool": name, "args": args, "session": m.name, "cwd": cwd, "side": true});
+    if let hooks::Outcome::Block(why) = hooks::fire(&hub.cfg.hooks, "pre_tool", name, &input, cwd) {
+        return format!("error: blocked by a hook: {why}");
+    }
+    match name {
+        "read_file" | "grep" | "find_references" => tools::call_confined(name, &args, cwd, &m.root),
+        "qh_status" => hub.status_text(m),
+        "past_sessions" => {
+            let me = lock(&m.session).clone();
+            crate::session::past(&crate::session::dir(), &m.root, &args, &me)
+        }
+        "recall" => {
+            if !hub.cfg.memory {
+                "error: memory is off (memory = false in config)".into()
+            } else {
+                crate::memory::call(&m.root, "recall", &args).map(|d| d.text).unwrap_or_else(|e| format!("error: {e}"))
+            }
+        }
+        "goto_definition" | "hover" | "web_search" | "web_fetch" => {
+            let mut cwd = cwd.to_path_buf();
+            let sb = crate::sandbox::Ctx { root: m.root.clone(), proxy: None, tab: m.name.clone(), stop: None };
+            tools::call(name, &args, &hub.cfg, &mut cwd, &hub.limits(m), &sb)
+        }
+        _ => format!("error: {name} isn't available in side chat (read-only tools only)"),
+    }
+}
+
+/// One `/btw` side-chat turn on its own message list and cancel flag. Never touches the main tab's
+/// messages, status, thinking, cancel, checkpoints, partial transcript, or hub events.
+pub fn side_turn(
+    hub: &Arc<Hub>,
+    m: &Arc<Member>,
+    msgs: &mut Vec<Value>,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut on: impl FnMut(SideEv),
+) {
+    const MAX_ROUNDS: usize = 12;
+    let (think, model, provider, all_tools) = {
+        let s = lock(&m.set);
+        let think = if !s.think { String::new() } else if s.effort.is_empty() { "on".into() } else { s.effort.clone() };
+        (think, s.model.clone(), s.provider.clone(), s.tools.clone())
+    };
+    let Some(prov) = crate::providers::resolve(&provider) else {
+        on(SideEv::Err(format!("no provider {provider}; /provider lists them")));
+        on(SideEv::Done(msgs.clone()));
+        return;
+    };
+    let schemas = side_schemas(&all_tools);
+    let ctx = hub.ctx_for(m, true).0;
+    let local = crate::providers::is_local(&provider, &model);
+    let cwd = m.cwd();
+    for round in 0..=MAX_ROUNDS {
+        if cancel.load(Relaxed) {
+            on(SideEv::Err("interrupted".into()));
+            break;
+        }
+        if round == MAX_ROUNDS {
+            let note = format!("stopped after {MAX_ROUNDS} tool rounds");
+            msgs.push(json!({"role": "assistant", "content": note}));
+            on(SideEv::Err(note));
+            break;
+        }
+        let r = {
+            let _hold = if local {
+                Some(hub.model.acquire(|| on(SideEv::Waiting)))
+            } else {
+                None
+            };
+            if cancel.load(Relaxed) {
+                Err(Error::Cancelled)
+            } else {
+                let mut stream = |thinking: bool, text: &str| {
+                    if cancel.load(Relaxed) {
+                        return false;
+                    }
+                    if !thinking && !text.is_empty() {
+                        on(SideEv::Token(text.to_string()));
+                    }
+                    true
+                };
+                backend::chat(&prov, &model, msgs, &schemas, &think, ctx, &hub.cfg.keep_alive, &mut stream)
+            }
+        };
+        let r = match r {
+            Ok(r) => r,
+            Err(Error::Cancelled) => {
+                on(SideEv::Err("interrupted".into()));
+                break;
+            }
+            Err(e) => {
+                on(SideEv::Err(format!("{e}")));
+                break;
+            }
+        };
+        let (price, paid) = (crate::usage::price(&provider, &model), crate::usage::paid(&provider, &model));
+        {
+            let mut t = lock(&m.turn);
+            t.usage.add(r.usage, price, paid);
+            if r.plan_pct.is_some() { t.plan_pct = r.plan_pct }
+        }
+        let delta = { let mut s = lock(&hub.spent); let b = s.cost; s.add(r.usage, price, paid); s.cost - b };
+        if delta > 0.0 && hub.cfg.budget_day > 0.0 { crate::budget::add_day(delta); }
+        let msg = r.msg;
+        msgs.push(msg.clone());
+        let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+        if calls.is_empty() {
+            break;
+        }
+        for c in calls {
+            let name = c["function"]["name"].as_str().unwrap_or("").to_string();
+            let mut args = parse_args(&c["function"]["arguments"]);
+            if let Some(s) = schemas.iter().find(|t| t["function"]["name"] == name.as_str()) {
+                if args.is_object() {
+                    args = coerce(&args, &s["function"]["parameters"]);
+                }
+            }
+            let result = if cancel.load(Relaxed) {
+                "interrupted by user".to_string()
+            } else {
+                side_dispatch(hub, m, &name, &args, &cwd)
+            };
+            let title = crate::ui::tool_title(&name, &args);
+            on(SideEv::Tool { title, args: args.to_string(), result: result.clone() });
+            msgs.push(json!({"role": "tool", "tool_name": name, "content": result}));
+        }
+    }
+    repair(msgs);
+    on(SideEv::Done(msgs.clone()));
 }
 
 /// "… RELIED ON: get_user, `UserDto.name`, the schema, web.py PROMISE: no" -> the answer without
@@ -1474,5 +1644,65 @@ mod memory_tests {
         assert_eq!(*lock(&seen), vec![("team_note".to_string(), true), ("team_note".to_string(), true)]);
         assert_eq!(*lock(&events), vec!["proposed team", "declined team", "proposed team", "saved team"]);
         assert!(propose_team_note(&hub, &m, "  ", add).starts_with("error"));
+    }
+}
+
+#[cfg(test)]
+mod side_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn side_tool_allowlist_refuses_mutating_and_guarded_calls_at_dispatch() {
+        let _env = lock(&crate::hub::tests::ENV);
+        let root = crate::sandbox::canon(&std::env::temp_dir()).join(format!("qh-side-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::env::set_var("QH_STATE_DIR", root.join("state"));
+        let _ = std::process::Command::new("git").arg("init").arg("-q").arg(&root).status();
+        std::fs::write(root.join("ok.txt"), "hello side\n").unwrap();
+        std::fs::write(root.join(".env"), "SECRET=topsecret\n").unwrap();
+        let confirms = Arc::new(Mutex::new(0usize));
+        let seen = confirms.clone();
+        let emit: crate::hub::Emit = Box::new(move |_, ev| {
+            if let Event::Confirm { reply, .. } = ev {
+                *lock(&seen) += 1;
+                let _ = reply.send(crate::hub::Answer::No);
+            }
+        });
+        let mut cfg = crate::config::load_defaults();
+        cfg.sandbox = true;
+        let hub = Hub::new(cfg, Some(format!("side-{}", std::process::id())), emit, true);
+        let m = hub.add("main", Some("all"), "", "", None, false, Some(root.clone())).unwrap();
+        // schemas are filtered strictly to SIDE_TOOLS
+        let schemas = side_schemas(&lock(&m.set).tools);
+        let names: Vec<&str> = schemas.iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+        assert!(!names.is_empty() && names.iter().all(|n| SIDE_TOOLS.contains(n)), "{names:?}");
+        for bad in ["bash", "write_file", "edit_file", "todo", "send_message", "browse", "remember", "forget", "spawn"] {
+            assert!(!names.contains(&bad), "schema leaked {bad}");
+        }
+        // dispatch refuses every non-allowlisted tool even if the model calls it anyway
+        for (name, args) in [
+            ("bash", json!({"cmd": "echo hi"})),
+            ("write_file", json!({"path": "new.txt", "content": "x"})),
+            ("edit_file", json!({"path": "ok.txt", "old": "hello", "new": "bye"})),
+            ("todo", json!({"items": [{"text": "a", "status": "pending"}]})),
+            ("send_message", json!({"to": "main", "text": "hi"})),
+            ("browse", json!({"url": "https://example.com"})),
+            ("remember", json!({"fact": "x"})),
+            ("forget", json!({"name": "x"})),
+        ] {
+            let out = side_dispatch(&hub, &m, name, &args, &root);
+            assert!(out.starts_with("error:"), "{name}: {out}");
+        }
+        assert!(!root.join("new.txt").exists());
+        // guarded secret read is refused with an error string and never opens a confirm
+        let env_out = side_dispatch(&hub, &m, "read_file", &json!({"path": ".env"}), &root);
+        assert!(env_out.starts_with("error:") && !env_out.contains("topsecret"), "{env_out}");
+        assert_eq!(*lock(&confirms), 0, "side chat must never open a confirm");
+        // allowed read-only tool works
+        let ok_out = side_dispatch(&hub, &m, "read_file", &json!({"path": "ok.txt"}), &root);
+        assert!(ok_out.contains("hello side"), "{ok_out}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

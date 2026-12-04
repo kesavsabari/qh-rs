@@ -102,6 +102,8 @@ pub struct Ctl {
     owed: Vec<String>,
     pub asking: String,
     pub running: bool,
+    /// Context-only messages queued while a turn is running (e.g. a forked side chat).
+    pub pending: Vec<Value>,
 }
 
 pub struct Member {
@@ -440,6 +442,7 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
         *lock(&m.msgs) = msgs;
         *lock(&m.turn) = new_turn(&path);
         *lock(&m.session) = path;
+        lock(&m.ctl).pending.clear();
         drop(set);
         self.save();
     }
@@ -576,6 +579,25 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
         out
     }
 
+    /// Context-only messages queued while this turn is running (e.g. a forked side chat).
+    pub fn take_pending(&self, m: &Member) -> Vec<Value> {
+        std::mem::take(&mut lock(&m.ctl).pending)
+    }
+
+    /// Add a context-only message without starting a turn: pushed and saved now when idle,
+    /// or queued on `Ctl.pending` while a turn is running so mid-turn tool ordering stays valid.
+    pub fn push_context(&self, m: &Member, msg: Value) -> bool {
+        let mut c = lock(&m.ctl);
+        if c.running {
+            c.pending.push(msg);
+            return false;
+        }
+        m.push(msg);
+        let msgs = lock(&m.msgs);
+        session::save(&lock(&m.session), &msgs);
+        true
+    }
+
     fn next(self: &Arc<Self>, m: &Arc<Member>) {
         // looked up before taking ctl: never lock the member list while holding a session's ctl
         if self.get(&m.name).is_none() {
@@ -663,7 +685,12 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
             *lock(&m.status) = "idle";
             // a teammate's answer queued during this turn's last model call would otherwise wait
             // for the user's next message: take it now (under ctl, so none slips in between)
-            let late = { let mut c = lock(&m.ctl); c.running = false; crate::team::answers_for(&m.name) };
+            let late = {
+                let mut c = lock(&m.ctl);
+                drain_pending_locked(&m, &mut c);
+                c.running = false;
+                crate::team::answers_for(&m.name)
+            };
             let done = { let mut t = lock(&m.turn); std::mem::take(&mut t.done).then_some(t.tokens) };
             if let Some(tokens) = done { hub.emit(&m.name, Event::Done { tokens }) }
             for a in late {
@@ -1085,6 +1112,18 @@ When finished, reply with a short summary; it is sent back automatically.", cwd.
             }
             _ => format!("error: unknown tool {name}"),
         }
+    }
+}
+
+/// Push any context-only messages still queued when a turn finishes, without starting a turn.
+fn drain_pending_locked(m: &Member, c: &mut Ctl) {
+    let pending = std::mem::take(&mut c.pending);
+    if !pending.is_empty() {
+        for msg in pending {
+            m.push(msg);
+        }
+        let msgs = lock(&m.msgs);
+        session::save(&lock(&m.session), &msgs);
     }
 }
 
@@ -1560,5 +1599,47 @@ marker exists: {}; output: {out}", marker.exists());
         drop(g);
         for h in hs { h.join().unwrap(); }
         assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn fork_while_idle_pushes_one_msg_and_while_running_queues_pending() {
+        let _env = lock(&ENV);
+        let root = std::env::temp_dir().join(format!("qh-btw-fork-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::env::set_var("QH_STATE_DIR", root.join("state"));
+        let hub = Hub::new(crate::config::load_defaults(), Some("btw-fork".into()), Box::new(|_, _| {}), false);
+        let m = hub.add("main", None, "", "", None, false, Some(root.clone())).unwrap();
+        let before = lock(&m.msgs).len();
+        let msg1 = json!({"role": "user", "content": "[side chat, for context only — no reply needed]\nQ: hi\nA: yo", "btw": {"title": "btw: test · 1 question"}});
+        assert!(hub.push_context(&m, msg1.clone()));
+        assert_eq!(lock(&m.msgs).len(), before + 1);
+        assert_eq!(lock(&m.msgs).last().unwrap(), &msg1);
+        assert!(!lock(&m.ctl).running);
+        assert!(lock(&m.ctl).inbox.is_empty());
+        assert!(lock(&m.ctl).pending.is_empty());
+        assert_eq!(session::load(&lock(&m.session)).last().unwrap(), &msg1);
+        // while running: queues on pending without mutating msgs, then drains via take_pending
+        lock(&m.ctl).running = true;
+        let msg2 = json!({"role": "user", "content": "[side chat, for context only — no reply needed]\nQ: two\nA: ok", "btw": {"title": "btw: test2 · 1 question"}});
+        assert!(!hub.push_context(&m, msg2.clone()));
+        assert_eq!(lock(&m.msgs).len(), before + 1);
+        assert_eq!(lock(&m.ctl).pending, vec![msg2.clone()]);
+        assert_eq!(hub.take_pending(&m), vec![msg2]);
+        assert!(lock(&m.ctl).pending.is_empty());
+        // still pending at turn end: drained without starting a turn
+        let msg3 = json!({"role": "user", "content": "[side chat, for context only — no reply needed]\nQ: three\nA: fine", "btw": {"title": "btw: test3 · 1 question"}});
+        assert!(!hub.push_context(&m, msg3.clone()));
+        {
+            let mut c = lock(&m.ctl);
+            drain_pending_locked(&m, &mut c);
+            c.running = false;
+        }
+        assert_eq!(lock(&m.msgs).len(), before + 2);
+        assert_eq!(lock(&m.msgs).last().unwrap(), &msg3);
+        assert!(lock(&m.ctl).pending.is_empty());
+        assert!(lock(&m.ctl).inbox.is_empty());
+        assert_eq!(session::load(&lock(&m.session)).last().unwrap(), &msg3);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

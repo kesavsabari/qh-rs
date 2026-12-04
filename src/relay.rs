@@ -711,7 +711,10 @@ mod tests {
 
     /// Whether the relay has closed `s` (it reads end-of-file or a reset within `wait`).
     fn closed(mut s: &TcpStream, wait: Duration) -> bool {
-        s.set_read_timeout(Some(wait)).unwrap();
+        // macOS refuses socket options (EINVAL) once the peer has reset the connection
+        if s.set_read_timeout(Some(wait)).is_err() {
+            return true;
+        }
         let mut b = [0u8; 64];
         match s.read(&mut b) {
             Ok(0) => true,

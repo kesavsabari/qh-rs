@@ -418,14 +418,14 @@ fn search_sessions(all: &[(PathBuf, Vec<Value>)], q: &str) -> String {
             (Some((m, _, _)), Some(t)) => {
                 let at = first_hit_char(&m.raw, &m.lower, &terms, &matched);
                 let snip: String = m.raw.chars().skip(at.saturating_sub(80)).collect();
-                format!("{} [{t}] {}: {}", id(*p), m.role, cut(&snip, 240))
+                format!("{} [{t}] {}: {}", id(p), m.role, cut(&snip, 240))
             }
             (Some((m, _, _)), None) => {
                 let at = first_hit_char(&m.raw, &m.lower, &terms, &matched);
                 let snip: String = m.raw.chars().skip(at.saturating_sub(80)).collect();
-                format!("{} {}: {}", id(*p), m.role, cut(&snip, 240))
+                format!("{} {}: {}", id(p), m.role, cut(&snip, 240))
             }
-            (None, Some(t)) => format!("{} title: {}", id(*p), cut(t, 240)),
+            (None, Some(t)) => format!("{} title: {}", id(p), cut(t, 240)),
             (None, None) => continue,
         };
         scored.push((score, line));

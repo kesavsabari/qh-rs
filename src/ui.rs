@@ -1116,7 +1116,8 @@ impl App {
                 // a turn's calls are listed together and their results arrive in the same order,
                 // so the result belongs to the earliest unanswered call in the trailing run of tool lines
                 let v = self.view(&name);
-                let run = v.items.iter().rev().take_while(|i| matches!(i, Item::Tool { .. })).count();
+                // notes can land mid-run (an auto-approval, a hint): they don't end it
+                let run = v.items.iter().rev().take_while(|i| matches!(i, Item::Tool { .. } | Item::Note(_))).count();
                 let start = v.items.len() - run;
                 if let Some(Item::Tool { title, result: r, args, .. }) = v.items.iter_mut().skip(start)
                     .find(|i| matches!(i, Item::Tool { result, .. } if result.is_empty())) {

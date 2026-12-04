@@ -49,6 +49,9 @@ pub struct Config {
     pub default_provider: String,
     pub ctx_set: bool,
     pub mouse: bool, // ctx came from config or --ctx; otherwise it is sized to the GPU
+    /// `smart_approvals = true|false`: in auto mode a quick model check lets routine risky commands
+    /// through and asks only about the rest; a hard floor (sudo, push, deploy…) always asks
+    pub smart_approvals: bool,
     /// qh-link relay server for teammates nothing else reaches: "default", "none", or
     /// "host:port#secret" (from `qh relay`), comma-separated for several
     pub relay: String,
@@ -229,6 +232,7 @@ pub fn load_defaults() -> Config {
         default_provider: String::new(),
         ctx_set: false,
         mouse: true,
+        smart_approvals: true,
         relay: "default".into(),
         verify: String::new(),
         team_share_files: true,
@@ -335,6 +339,7 @@ pub fn load() -> Config {
         }
         if let Some(v) = t.get("lsp_wait_ms").and_then(|v| v.as_integer()) { c.lsp_wait_ms = v.clamp(0, 30_000) as u64 }
         if let Some(v) = t.get("mouse").and_then(|v| v.as_bool()) { c.mouse = v }
+        if let Some(v) = t.get("smart_approvals").and_then(|v| v.as_bool()) { c.smart_approvals = v }
         if let Some(v) = t.get("memory").and_then(|v| v.as_bool()) { c.memory = v }
         if let Some(v) = t.get("browser_headless").and_then(|v| v.as_bool()) { c.browser_headless = v }
         if let Some(a) = t.get("browser_allow_hosts").and_then(|v| v.as_array()) {

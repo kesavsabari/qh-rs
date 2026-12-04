@@ -993,7 +993,7 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
     }
 
     /// Whether the current mode approves this call without asking.
-    fn mode_allows(&self, m: &Member, tool: &str, a: &Value) -> bool {
+    pub(crate) fn mode_allows(&self, m: &Member, tool: &str, a: &Value) -> bool {
         let edit = matches!(tool, "write_file" | "edit_file" | "rename_symbol");
         match self.mode_name() {
             "auto-edit" => edit,

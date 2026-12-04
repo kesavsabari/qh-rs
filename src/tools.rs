@@ -1025,7 +1025,8 @@ pub fn risky(name: &str, a: &Value, cfg: &Config) -> bool {
         Regex::new(r"(?i)submit|buy|pay|order|checkout|send|delete|remove|confirm|purchase|sign ?up|apply|post").unwrap()
     });
     match name {
-        "write_file" | "edit_file" | "rename_symbol" | "type" | "tell_team" => true,
+        "write_file" | "edit_file" | "rename_symbol" | "type" => true,
+        "tell_team" => !sa(a, "action").trim().eq_ignore_ascii_case("list"),
         "bash" => !is_safe(sa(a, "cmd")),
         "click" => RISKY_LABEL.is_match(&browser::label(a)),
         _ if crate::mcp::is_mcp(name) => !crate::mcp::trusted(name),

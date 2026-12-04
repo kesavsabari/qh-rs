@@ -911,7 +911,7 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
             let fin = engine::run(&hub, &m, text);
             hub.release_files(&m.name);
             // a teammate's request we accepted: they hear it's done (or stopped)
-            crate::team::request_done(&m.cwd(), &request, &fin);
+            crate::team::request_done(&m.name, &m.cwd(), &request, &fin);
             // in a team project: refresh this session's fact sheet (decided / next) for teammates
             if crate::team::running_here(&m.cwd()) && !fin.starts_with("error") && fin != "interrupted" {
                 let (hub, m, fin) = (hub.clone(), m.clone(), fin.clone());
@@ -1272,9 +1272,9 @@ put your result or answer there.");
                 if !self.send(&to, &s("text"), &me.name, hops, None) {
                     // a teammate's login: that's another person's machine, which send_message can't reach
                     let login = to.trim_start_matches('@').split('/').next().unwrap_or("");
-                    if crate::team::people().iter().any(|p| p.0 == login) {
-                        return format!("error: {login} is a teammate on another machine; send_message only reaches your own tabs. \
-Use tell_team (to=\"{login}\") to hand them work, or ask_team to ask them something.");
+                    if let Ok(who) = crate::team::resolve_name(login) {
+                        return format!("error: {who} is a teammate on another machine; send_message only reaches your own tabs. \
+Use tell_team (to=\"{who}\") to hand them work, or ask_team to ask them something.");
                     }
                     return format!("error: no session {to}. Sessions: {}", others());
                 }
@@ -1499,13 +1499,19 @@ file or function in the question and it goes to whoever is changing or using it.
 their agent answers from its live session; the answer arrives later as a message, so keep working meanwhile. to = \"login\" or \
 \"login/session\" (optional). To see their actual code, use read_team_file instead.",
                &[("question", "string"), ("to", "string"), ("deep", "boolean")], &["question"]),
-        schema("tell_team", &format!("Send a teammate's agent a message: hand them their part of a task, or tell them a decision \
-they build on (an API shape, a route, a file layout). It waits in their Requests until the person accepts it, then runs in their session on their machine; they may reply or decline instead. to = \"login\" or \
-\"login/session\" (their first session when no session is named). Be specific: what to build, and the agreed interface. \
+        schema("tell_team", &format!("Send a teammate's agent a message, or manage requests you sent. \
+action defaults to \"send\" (needs to and text; optional expires_minutes). Other actions: \
+\"list\" (show sent requests and status; optional to filter), \
+\"amend\" (edit an open request: needs id and text, optional packet fields), \
+\"cancel\" (withdraw an open request: needs id), \
+\"expire\" (expire an open request now: needs id). \
+A sent request waits in their Requests until the person accepts it, then runs in their session on their machine; \
+they may reply or decline instead. to = \"login\" or \"login/session\" (their first session when no session is named). \
+Be specific: what to build, and the agreed interface. \
 When you hand over work you started, also fill the packet they read on accepting: done and left (one item per line), files \
 (comma-separated paths), watch_out (gotchas), branch (where your commits are). {TEAM_FILES}"),
-               &[("to", "string"), ("text", "string"), ("done", "string"), ("left", "string"), ("files", "string"),
-                 ("watch_out", "string"), ("branch", "string")], &["to", "text"]),
+               &[("action", "string"), ("to", "string"), ("text", "string"), ("id", "integer"), ("expires_minutes", "integer"),
+                 ("done", "string"), ("left", "string"), ("files", "string"), ("watch_out", "string"), ("branch", "string")], &[]),
         schema("promise", "Write down what your code counts on in a teammate's function (its interface or behaviour: \
 \"get_user returns None for unknown ids, never panics\", \"Order.total is in cents\"). Whenever anyone on the team changes \
 that function, their edit is checked against it first, and a break is held and sent to you as a request instead of landing \

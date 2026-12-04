@@ -146,6 +146,7 @@ pub struct Incoming {
     pub until: u64,           // ...till this time, then back on the card (0: till you pick it)
     pub packet: Value,        // a handover's packet from the sender's agent: done, left, files, watch, branch
     pub draft: Option<(String, Vec<String>)>, // a question our agent answered with a promise, held for you: (answer, names)
+    pub expires_at: u64,      // unix seconds when this expires; 0 = default 14d (REQUEST_LIFE)
 }
 
 impl Incoming {
@@ -161,22 +162,26 @@ impl Incoming {
 /// Where a request is, the same words on both sides. The sender learns each step from the
 /// receiver's status messages; "queued" is the sender's own until the first one comes back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Status { #[default] Queued, Delivered, Seen, Replied, Accepted, Declined, Withdrawn, Expired }
+pub enum Status { #[default] Queued, Delivered, Seen, Replied, Accepted, Done, Declined, Withdrawn, Expired }
 
 impl Status {
     pub fn as_str(self) -> &'static str {
         match self {
             Status::Queued => "queued", Status::Delivered => "delivered", Status::Seen => "seen", Status::Replied => "replied",
-            Status::Accepted => "accepted", Status::Declined => "declined", Status::Withdrawn => "withdrawn", Status::Expired => "expired",
+            Status::Accepted => "accepted", Status::Done => "done", Status::Declined => "declined", Status::Withdrawn => "withdrawn", Status::Expired => "expired",
         }
     }
     pub fn parse(s: &str) -> Option<Status> {
-        [Status::Queued, Status::Delivered, Status::Seen, Status::Replied, Status::Accepted, Status::Declined, Status::Withdrawn, Status::Expired]
+        [Status::Queued, Status::Delivered, Status::Seen, Status::Replied, Status::Accepted, Status::Done, Status::Declined, Status::Withdrawn, Status::Expired]
             .into_iter().find(|x| x.as_str() == s)
     }
-    /// Nothing more happens to it.
-    pub fn done(self) -> bool {
-        matches!(self, Status::Accepted | Status::Declined | Status::Withdrawn | Status::Expired)
+    /// Still awaiting accept/decline: may be withdrawn, amended, resent or expired.
+    pub fn is_open(self) -> bool {
+        matches!(self, Status::Queued | Status::Delivered | Status::Seen | Status::Replied)
+    }
+    /// Finished for good; nothing more happens to it.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Status::Done | Status::Declined | Status::Withdrawn | Status::Expired)
     }
 }
 
@@ -191,9 +196,10 @@ pub struct Outgoing {
     pub from_session: String,
     pub ts: u64,
     pub history: Vec<(Status, u64)>,
-    pub reply: String, // their latest words back (a reply, or why they declined)
+    pub reply: String, // their latest words back (a reply, completion summary, or why they declined)
     pub packet: Value, // the handover packet it went with (Null if none), so a resend keeps it
-    pub was: Vec<u64>, // ids it went under before a resend, so their news about those still lands here
+    pub was: Vec<u64>, // ids it went under before a resend or amend, so their news about those still lands here
+    pub expires_at: u64, // unix seconds when this expires; 0 = default 14d (REQUEST_LIFE)
 }
 
 impl Outgoing {
@@ -321,6 +327,7 @@ struct State {
     seen: HashMap<String, u64>, // highest message id handled, per sender
     pending: Vec<Incoming>,
     sent: Vec<Outgoing>,        // our requests and their statuses (the last 100)
+    active_req: HashMap<String, (String, u64)>, // local session -> (from, request id) currently running
     fyi: Vec<Fyi>,              // answers, reviews, mentions (the last 50)
     last_open: u64,             // when qh last had this project open before this run
     away_until: u64,            // when the first read of the board finished; 0 until it has
@@ -1210,6 +1217,7 @@ fn incoming_json(i: &Incoming) -> Value {
     json!({"from": i.from, "id": i.id, "session": i.session, "text": i.text, "ts": i.ts, "from_session": i.from_session,
            "replied": i.replied, "kind": i.kind, "snoozed": i.snoozed, "until": i.until, "packet": i.packet,
            "draft": i.draft.as_ref().map(|d| json!([d.0, d.1])), "history": history_json(&i.history),
+           "expires_at": i.expires_at,
            "question": i.question.as_ref().map(|q| json!({"repo": q.repo, "from": q.from, "from_session": q.from_session,
                                                            "id": q.id, "session": q.session, "text": q.text}))})
 }
@@ -1222,6 +1230,7 @@ fn incoming_of(v: &Value) -> Incoming {
         from_session: s("from_session"), replied: v["replied"].as_bool().unwrap_or(false), kind: s("kind"),
         snoozed: v["snoozed"].as_bool().unwrap_or(false), history: history_of(&v["history"]),
         until: v["until"].as_u64().unwrap_or(0), packet: v["packet"].clone(),
+        expires_at: v["expires_at"].as_u64().unwrap_or(0),
         draft: v["draft"][0].as_str().map(|a| (a.to_string(), v["draft"][1].as_array().into_iter().flatten()
             .filter_map(|x| x.as_str().map(String::from)).collect())),
         question: q.is_object().then(|| Question {
@@ -1233,7 +1242,7 @@ fn incoming_of(v: &Value) -> Incoming {
 
 fn outgoing_json(o: &Outgoing) -> Value {
     json!({"id": o.id, "to": o.to, "session": o.session, "text": o.text, "kind": o.kind, "from_session": o.from_session,
-           "ts": o.ts, "history": history_json(&o.history), "reply": o.reply, "packet": o.packet, "was": o.was})
+           "ts": o.ts, "history": history_json(&o.history), "reply": o.reply, "packet": o.packet, "was": o.was, "expires_at": o.expires_at})
 }
 
 fn outgoing_of(v: &Value) -> Outgoing {
@@ -1241,7 +1250,8 @@ fn outgoing_of(v: &Value) -> Outgoing {
     Outgoing { id: v["id"].as_u64().unwrap_or(0), to: s("to"), session: s("session"), text: s("text"), kind: s("kind"),
                from_session: s("from_session"), ts: v["ts"].as_u64().unwrap_or(0), history: history_of(&v["history"]), reply: s("reply"),
                packet: if v["packet"].is_object() { v["packet"].clone() } else { Value::Null },
-               was: v["was"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect() }
+               was: v["was"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect(),
+               expires_at: v["expires_at"].as_u64().unwrap_or(0) }
 }
 
 /// What's in flight survives a restart: our outbox (else a request to someone offline is gone the
@@ -1334,13 +1344,18 @@ fn knows_status(s: &State, to: &str) -> bool {
     s.peers.get(to).is_none_or(|p| !p.qh.is_empty() && !crate::update::newer("0.2.6", &p.qh))
 }
 
+/// Whether their qh reads Status::Done (0.2.10 on); earlier peers still get the DM fallback.
+fn knows_done(s: &State, to: &str) -> bool {
+    s.peers.get(to).is_none_or(|p| !p.qh.is_empty() && !crate::update::newer("0.2.10", &p.qh))
+}
+
 fn push_fyi(s: &mut State, kind: &str, text: String) {
     s.fyi.push(Fyi { ts: now(), kind: kind.into(), text });
     let n = s.fyi.len();
     if n > 50 { s.fyi.drain(..n - 50); }
 }
 
-/// Requests nobody acted on for two weeks: gone, and the sender is told.
+/// Requests nobody acted on for two weeks (or past their custom `expires_at`): gone, and the sender is told.
 /// Over the cap: news about requests goes first, then the oldest of what's left.
 fn trim_outbox(s: &mut State) {
     let mut over = s.outbox.len().saturating_sub(OUTBOX_MAX);
@@ -1351,10 +1366,29 @@ fn trim_outbox(s: &mut State) {
 }
 
 fn expire_locked(s: &mut State) -> Vec<(String, u64)> {
-    let old: Vec<(String, u64)> = s.pending.iter().filter(|i| now().saturating_sub(i.arrived()) > REQUEST_LIFE)
-        .map(|i| (i.from.clone(), i.id)).collect();
+    let t = now();
+    let old: Vec<(String, u64)> = s.pending.iter().filter(|i| {
+        if i.expires_at > 0 { t >= i.expires_at } else { t.saturating_sub(i.arrived()) > REQUEST_LIFE }
+    }).map(|i| (i.from.clone(), i.id)).collect();
     for (from, id) in &old {
         decide_locked(s, from, *id, "expired");
+    }
+    let mut expired_sent = vec![];
+    for o in &mut s.sent {
+        if o.expires_at > 0 && t >= o.expires_at && o.status().is_open() {
+            o.history.push((Status::Expired, t));
+            expired_sent.push((o.to.clone(), o.id, o.was.clone()));
+        }
+    }
+    for (to, id, was) in expired_sent {
+        s.outbox.retain(|m| m["id"].as_u64() != Some(id));
+        if knows_status(s, &to) {
+            s.next_id += 1;
+            let mut w = json!({"id": s.next_id, "to": to, "kind": "w", "re": id, "ts": t});
+            if !was.is_empty() { w["was"] = json!(was); }
+            s.outbox.push(w);
+        }
+        s.dirty = true;
     }
     trim_outbox(s);
     old
@@ -1477,7 +1511,7 @@ pub fn start(cwd: &Path, summary: Summary, hooks: Hooks, background: bool) -> Re
     let (running, finished) = (std::sync::Arc::new(AtomicBool::new(true)), std::sync::Arc::new(AtomicBool::new(false)));
     STATES.lock().unwrap().get_or_insert_with(HashMap::new).insert(repo.clone(), State {
         repo: repo.clone(), me: me.clone(), peers: HashMap::new(), error: String::new(), key: load_key(&repo),
-        outbox: saved.outbox, next_id, seen, pending: saved.pending, sent: saved.sent, fyi: saved.fyi, last_open: saved.ts, away_until: 0, flow: saved.flow,
+        outbox: saved.outbox, next_id, seen, pending: saved.pending, sent: saved.sent, active_req: HashMap::new(), fyi: saved.fyi, last_open: saved.ts, away_until: 0, flow: saved.flow,
         roles: load_roles(&repo),
         approved: load_list("team-approved", &repo), asking: vec![], invites, chat,
         epoch: std::fs::read_to_string(per_repo("team-epoch", &repo)).ok().and_then(|e| e.trim().parse().ok()).unwrap_or(0),
@@ -2242,13 +2276,47 @@ fn msg_id(s: &State) -> u64 {
     (now() * 1000).max(last + 1)
 }
 
+/// Resolve a teammate query against known logins: exact case-insensitive match, then unique
+/// case-insensitive prefix match. Leading `@` and surrounding whitespace are stripped.
+pub fn resolve_in<'a>(query: &str, logins: impl IntoIterator<Item = &'a str>) -> Result<String, String> {
+    let q = query.trim().trim_start_matches('@').trim();
+    let mut all: Vec<&'a str> = logins.into_iter().filter(|l| !l.is_empty()).collect();
+    all.sort_unstable();
+    all.dedup();
+    if all.is_empty() {
+        return Err("nobody else is in this team yet".into());
+    }
+    if q.is_empty() {
+        return Err(format!("no teammate given. Teammates: {}", all.join(", ")));
+    }
+    if let Some(exact) = all.iter().find(|l| l.eq_ignore_ascii_case(q)) {
+        return Ok((*exact).to_string());
+    }
+    let ql = q.to_ascii_lowercase();
+    let hits: Vec<&'a str> = all.iter().copied().filter(|l| l.to_ascii_lowercase().starts_with(&ql)).collect();
+    match hits.as_slice() {
+        [one] => Ok((*one).to_string()),
+        [] => Err(format!("no teammate {q}. Teammates: {}", all.join(", "))),
+        many => Err(format!("ambiguous teammate \"{q}\": matches {} (use the full login)", many.join(", "))),
+    }
+}
+
+fn resolve_peer(s: &State, query: &str) -> Result<String, String> {
+    resolve_in(query, s.peers.values().filter(|p| p.joined && p.login != s.me).map(|p| p.login.as_str()))
+}
+
+/// Resolve a teammate name against the current team's joined peers.
+pub fn resolve_name(query: &str) -> Result<String, String> {
+    cur(|s| resolve_peer(s, query)).unwrap_or_else(|| Err("team mode is off".into()))
+}
+
 /// Seal `text` for `to` alone and publish it with our next write.
 /// Returns the line as it goes over the direct line (`quick_send`).
 fn dm_locked(s: &mut State, to: &str, text: &str) -> Result<Value, String> {
-    let to = to.trim_start_matches('@');
     let secret = s.secret.clone().ok_or("team mode is off")?;
-    let p = s.peers.get(to).filter(|p| p.joined && !p.pub_key.is_empty()).ok_or_else(|| format!("no teammate {to}"))?;
-    let sealed = tc::seal_for(&secret, &p.pub_key, &s.repo, "dm", &s.me, to, text.as_bytes()).ok_or("couldn't seal the message")?;
+    let to = resolve_peer(s, to)?;
+    let p = s.peers.get(&to).filter(|p| p.joined && !p.pub_key.is_empty()).ok_or_else(|| format!("no teammate {to}"))?;
+    let sealed = tc::seal_for(&secret, &p.pub_key, &s.repo, "dm", &s.me, &to, text.as_bytes()).ok_or("couldn't seal the message")?;
     let (id, ts) = (msg_id(s), now());
     s.my_dms.push(json!({"id": id, "ts": ts, "box": sealed}));
     let n = s.my_dms.len();
@@ -2267,9 +2335,9 @@ fn group_locked(s: &mut State, name: &str, logins: &[String]) -> Result<String, 
     if name.is_empty() || logins.is_empty() { return Err("usage: /team group <name> <login> <login>…".into()) }
     let mut members = vec![s.me.clone()];
     for l in logins {
-        let l = l.trim_start_matches('@');
-        if !s.peers.get(l).is_some_and(|p| p.joined && !p.pub_key.is_empty()) { return Err(format!("no teammate {l}")) }
-        if !members.iter().any(|m| m == l) { members.push(l.to_string()) }
+        let l = resolve_peer(s, l)?;
+        if !s.peers.get(&l).is_some_and(|p| p.joined && !p.pub_key.is_empty()) { return Err(format!("no teammate {l}")) }
+        if !members.iter().any(|m| m == &l) { members.push(l) }
     }
     if members.len() < 2 { return Err("a group needs at least one teammate besides you".into()) }
     if s.groups.values().any(|g| g.name.eq_ignore_ascii_case(&name)) { return Err(format!("there's already a group {name}")) }
@@ -2306,8 +2374,8 @@ fn group_send_locked(s: &mut State, gid: &str, text: &str) -> Result<Value, Stri
 
 /// `/dm <login> <text>`: a private message, readable only by the two of you.
 pub fn dm_send(to: &str, text: &str) -> Result<String, String> {
-    let to = to.trim_start_matches('@').to_string();
     let (repo, quick, msg) = cur(|s| {
+        let to = resolve_peer(s, to)?;
         let quick = dm_locked(s, &to, text)?;
         let online = s.peers.get(&to).is_some_and(|p| p.online);
         Ok::<_, String>((s.repo.clone(), quick, format!("→ @{to} (private){}", if online { "" } else { ": they're offline; it reaches them when they're back" })))
@@ -2560,17 +2628,26 @@ fn take_in(repo: &str, me: &String, key: Option<Key>, mut p: Peer, hooks: &Hooks
         if id <= s.seen.get(login).copied().unwrap_or(0) || s.pending.iter().any(|x| x.from == *login && x.id == id) {
             continue;
         }
-        // a resend of one we still hold: same card, under its new id (their news about it uses that)
-        let was: Vec<u64> = m["was"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
-        if let Some(x) = s.pending.iter_mut().find(|x| x.from == *login && was.contains(&x.id)) {
-            x.id = id;
-            s.dirty = true;
-            continue;
+        // a resend or amend of one we still hold: same card, updated in place under its new id
+        if m["kind"].is_null() {
+            let was: Vec<u64> = m["was"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+            if let Some(x) = s.pending.iter_mut().find(|x| x.from == *login && was.contains(&x.id)) {
+                x.id = id;
+                let mut amended = false;
+                if let Some(t) = m["text"].as_str().filter(|t| *t != x.text) { x.text = t.to_string(); amended = true; }
+                let pk = if m["packet"].is_object() { m["packet"].clone() } else { Value::Null };
+                if pk != x.packet { x.packet = pk; amended = true; }
+                if let Some(exp) = m["expires_at"].as_u64().filter(|e| *e != x.expires_at) { x.expires_at = exp; amended = true; }
+                s.dirty = true;
+                if amended { (hooks.changed)(TeamEvent::Arrived { from: login.clone(), id }); }
+                continue;
+            }
         }
         let mut inc = Incoming { from: login.clone(), id, session: m["session"].as_str().unwrap_or("main").into(),
                                  text: m["text"].as_str().unwrap_or("").into(), question: None, ts: m["ts"].as_u64().unwrap_or_else(now),
                                  from_session: m["from_session"].as_str().unwrap_or("").into(), replied: false,
-                                 packet: if m["packet"].is_object() { m["packet"].clone() } else { Value::Null }, ..Default::default() };
+                                 packet: if m["packet"].is_object() { m["packet"].clone() } else { Value::Null },
+                                 expires_at: m["expires_at"].as_u64().unwrap_or(0), ..Default::default() };
         let role = s.roles.get(login).map(String::as_str).unwrap_or("member");
         if m["kind"] == "s" {
             // where one of our requests is now
@@ -2579,7 +2656,8 @@ fn take_in(repo: &str, me: &String, key: Option<Key>, mut p: Peer, hooks: &Hooks
             let (re, text) = (m["re"].as_u64().unwrap_or(0), inc.text.clone());
             let Some(st) = m["status"].as_str().and_then(Status::parse) else { continue };
             let Some(o) = s.sent.iter_mut().find(|o| o.to == *login && (o.id == re || o.was.contains(&re))) else { continue };
-            let id = o.id; // the id it goes under now, after any resend
+            let id = o.id; // the id it goes under now, after any resend or amend
+            if o.status().is_terminal() && st.is_open() { continue }
             if o.history.iter().any(|h| h.0 == st) && st != Status::Replied {
                 if st == Status::Seen && !text.is_empty() { o.reply = text.clone() } // "seen, back to it 14:00"
                 continue;
@@ -2591,8 +2669,10 @@ fn take_in(repo: &str, me: &String, key: Option<Key>, mut p: Peer, hooks: &Hooks
             let line = match st {
                 Status::Replied => Some(format!("{login} replied to \"{what}\": {text}")),
                 Status::Accepted => Some(format!("{login} accepted \"{what}\"")),
+                Status::Done => Some(format!("{login} finished \"{what}\"{}", if text.is_empty() { String::new() } else { format!(": {text}") })),
                 Status::Declined => Some(format!("{login} declined \"{what}\"{}", if text.is_empty() { String::new() } else { format!(": {text}") })),
-                Status::Expired => Some(format!("\"{what}\" expired: {login} didn't act on it in two weeks")),
+                Status::Expired => Some(if o.expires_at > 0 { format!("\"{what}\" expired before {login} acted on it") }
+                                        else { format!("\"{what}\" expired: {login} didn't act on it in two weeks") }),
                 _ => None,
             };
             if let Some(line) = line {
@@ -2608,10 +2688,11 @@ fn take_in(repo: &str, me: &String, key: Option<Key>, mut p: Peer, hooks: &Hooks
             s.seen.insert(login.clone(), id);
             s.dirty = true;
             let re = m["re"].as_u64().unwrap_or(0);
-            if let Some(i) = s.pending.iter().position(|x| x.from == *login && x.id == re) {
+            let was: Vec<u64> = m["was"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+            if let Some(i) = s.pending.iter().position(|x| x.from == *login && (x.id == re || was.contains(&x.id))) {
                 let gone = s.pending.remove(i);
                 say_locked(repo, s, hooks, format!("{login} withdrew their request: \"{}\"", clip_to(bare(&gone.text), 80)));
-                (hooks.changed)(TeamEvent::Gone { from: login.clone(), id: re });
+                (hooks.changed)(TeamEvent::Gone { from: login.clone(), id: gone.id });
             }
             continue;
         }
@@ -2826,33 +2907,86 @@ pub fn send_from(to: &str, session: &str, text: &str, from_session: &str) -> Res
 /// `send_from` with a handover packet the sending agent wrote: what's done, what's left, the
 /// files, what to watch out for, the branch. The receiver sees it when they accept.
 pub fn send_packet(to: &str, session: &str, text: &str, from_session: &str, packet: Value) -> Result<String, String> {
-    cur(|s| {
-        if s.key.is_none() {
-            return Err("you're not in the team yet: waiting to be let in".to_string());
+    send_packet_exp(to, session, text, from_session, packet, 0)
+}
+
+/// `send_packet` with an optional expiry timestamp (unix seconds; 0 = default 14d).
+pub fn send_packet_exp(to: &str, session: &str, text: &str, from_session: &str, packet: Value, expires_at: u64) -> Result<String, String> {
+    cur(|s| send_packet_locked(s, to, session, text, from_session, packet, expires_at))
+        .ok_or("team mode is off".to_string())?
+        .map(|(log_line, msg)| { log(&log_line); msg })
+}
+
+fn send_packet_locked(s: &mut State, to: &str, session: &str, text: &str, from_session: &str, packet: Value, expires_at: u64) -> Result<(String, String), String> {
+    if s.key.is_none() {
+        return Err("you're not in the team yet: waiting to be let in".to_string());
+    }
+    let to = resolve_peer(s, to)?;
+    let p = s.peers.get(&to).ok_or_else(|| format!("no teammate {to}"))?;
+    if !p.sessions.iter().any(|(n, _, _)| n == session) {
+        return Err(format!("{to} has no session {session}"));
+    }
+    if p.roles.get(&s.me).is_some_and(|r| r == "viewer") {
+        return Err(format!("{to} has you as view only: you can read their sessions but not ask their agent"));
+    }
+    let online = p.online;
+    let t = now();
+    s.next_id += 1;
+    let id = s.next_id;
+    let mut m = json!({"id": id, "to": to, "session": session, "text": text, "from_session": from_session, "ts": t});
+    let packet = if packet.is_object() { m["packet"] = packet.clone(); packet } else { Value::Null };
+    if expires_at > 0 { m["expires_at"] = json!(expires_at); }
+    s.outbox.push(m);
+    s.sent.push(Outgoing { id, to: to.clone(), session: session.into(), text: text.into(), kind: "handover".into(),
+                           from_session: from_session.into(), ts: t, history: vec![(Status::Queued, t)],
+                           reply: String::new(), packet, was: vec![], expires_at });
+    let n = s.sent.len();
+    if n > 100 { s.sent.drain(..n - 100); }
+    s.dirty = true;
+    let exp = if expires_at > 0 { format!("; expires {}", clock(expires_at)) } else { String::new() };
+    Ok((format!("you asked {to}'s {session} (#{id}): {text}"),
+        format!("asked {to}'s {session} (#{id}): it waits in their Requests and runs on their machine only once they accept it{}{exp}",
+                if online { "" } else { " (they're offline, so it waits for them)" })))
+}
+
+/// Outgoing requests as a compact list, newest first (optionally filtered by teammate).
+pub fn list_outgoing(to_filter: Option<&str>) -> String {
+    cur(|s| list_outgoing_locked(s, to_filter)).unwrap_or_else(|| "team mode is off".into())
+}
+
+fn list_outgoing_locked(s: &mut State, to_filter: Option<&str>) -> String {
+    expire_locked(s);
+    let filter = match to_filter.map(|t| t.trim().trim_start_matches('@')).filter(|t| !t.is_empty()) {
+        Some(raw) => {
+            let who = raw.split('/').next().unwrap_or(raw);
+            match resolve_peer(s, who) {
+                Ok(login) => Some(login),
+                Err(e) => match s.sent.iter().find(|o| o.to.eq_ignore_ascii_case(who)) {
+                    Some(o) => Some(o.to.clone()),
+                    None => return e,
+                },
+            }
         }
-        let p = s.peers.get(to).ok_or_else(|| format!("no teammate {to}"))?;
-        if !p.sessions.iter().any(|(n, _, _)| n == session) {
-            return Err(format!("{to} has no session {session}"));
+        None => None,
+    };
+    let rows: Vec<String> = s.sent.iter().rev()
+        .filter(|o| filter.as_ref().is_none_or(|f| o.to == *f))
+        .map(|o| {
+            let st = o.status().as_str();
+            let when = ago(o.history.last().map_or(o.ts, |h| h.1));
+            let body = clip_to(bare(&o.text), 80);
+            let to = if o.session.is_empty() { o.to.clone() } else { format!("{}/{}", o.to, o.session) };
+            let reply = if o.reply.is_empty() { String::new() } else { format!("  [{}]", clip_to(&o.reply, 80)) };
+            format!("#{}  {to}  {st}  {when}  {body}{reply}", o.id)
+        }).collect();
+    if rows.is_empty() {
+        match filter {
+            Some(who) => format!("no requests sent to {who}"),
+            None => "no requests sent yet".into(),
         }
-        if p.roles.get(&s.me).is_some_and(|r| r == "viewer") {
-            return Err(format!("{to} has you as view only: you can read their sessions but not ask their agent"));
-        }
-        let online = p.online;
-        s.next_id += 1;
-        let id = s.next_id;
-        let mut m = json!({"id": id, "to": to, "session": session, "text": text, "from_session": from_session, "ts": now()});
-        let packet = if packet.is_object() { m["packet"] = packet.clone(); packet } else { Value::Null };
-        s.outbox.push(m);
-        s.sent.push(Outgoing { id, to: to.into(), session: session.into(), text: text.into(), kind: "handover".into(),
-                               from_session: from_session.into(), ts: now(), history: vec![(Status::Queued, now())],
-                               reply: String::new(), packet, was: vec![] });
-        let n = s.sent.len();
-        if n > 100 { s.sent.drain(..n - 100); }
-        s.dirty = true;
-        Ok((format!("you asked {to}'s {session}: {text}"),
-            format!("asked {to}'s {session}: it waits in their Requests and runs on their machine only once they accept it{}",
-                    if online { "" } else { " (they're offline, so it waits for them)" })))
-    }).ok_or("team mode is off".to_string())?.map(|(log_line, msg)| { log(&log_line); msg })
+    } else {
+        rows.join("\n")
+    }
 }
 
 /// Say something in the team chat (to people, not agents: nothing runs).
@@ -2956,6 +3090,11 @@ fn done_text(text: &str, fin: &str) -> String {
     else { format!("finished your request \"{what}\": {}", clip_to(fin.trim(), 400)) }
 }
 
+fn done_summary(fin: &str) -> String {
+    if fin == "interrupted" || fin.starts_with("error") { "stopped before it finished".into() }
+    else { clip_to(fin.trim(), 400) }
+}
+
 /// A DM sent now over the direct line; a failure only goes in the team log.
 fn dm_now(repo: &str, to: &str, text: &str) {
     match with(repo, |s| dm_locked(s, to, text)) {
@@ -2966,11 +3105,33 @@ fn dm_now(repo: &str, to: &str, text: &str) {
 }
 
 /// A session's turn on an accepted request ended: the requester hears how it went.
-pub fn request_done(cwd: &Path, request: &str, fin: &str) {
+pub fn request_done(session: &str, cwd: &Path, request: &str, fin: &str) {
     let Some((from, text)) = request.strip_prefix("[accepted request from ").and_then(|r| r.split_once("]: ")) else { return };
     let Some((_, repo)) = repo_of(cwd) else { return };
     if !running_for(&repo) { return }
-    dm_now(&repo, from, &done_text(text.split("\n\n[").next().unwrap_or(text), fin));
+    request_done_in(&repo, session, from, text, fin);
+}
+
+fn request_done_in(repo: &str, session: &str, from: &str, text: &str, fin: &str) {
+    let body = text.split("\n\n[").next().unwrap_or(text);
+    let summary = done_summary(fin);
+    let need_dm = with(repo, |s| {
+        let req_id = if s.active_req.get(session).is_some_and(|(f, _)| f == from) {
+            s.active_req.remove(session).map(|(_, id)| id)
+        } else {
+            let k = s.active_req.iter().find(|(_, (f, _))| f == from).map(|(k, _)| k.clone());
+            k.and_then(|k| s.active_req.remove(&k)).map(|(_, id)| id)
+                .or_else(|| s.flow.taken.iter().rev().find(|t| t.from == from && t.text == body).map(|t| t.id))
+        };
+        // only a 0.2.10+ peer reads "done"; an older one drops the unknown word, so it gets the DM instead
+        match req_id {
+            Some(id) if knows_done(s, from) => { status_about(s, from, id, Status::Done, &summary, body); false }
+            _ => true,
+        }
+    }).unwrap_or(false);
+    if need_dm {
+        dm_now(repo, from, &done_text(body, fin));
+    }
 }
 
 /// Take a waiting request off the list and mark it handled; the requester learns which way it
@@ -2996,6 +3157,7 @@ fn decide_why_locked(s: &mut State, from: &str, id: u64, answer: &str, why: &str
         (None, "expired") => status_out(s, from, id, Status::Expired, ""),
         (None, _) => {
             status_out(s, from, id, Status::Accepted, "");
+            s.active_req.insert(inc.session.clone(), (from.to_string(), id));
             let mut t = inc.clone();
             t.history.push((Status::Accepted, now()));
             s.flow.taken.push(t);
@@ -3376,12 +3538,12 @@ pub fn role_of(login: &str) -> String {
 
 /// Forget an expired or finished request of ours ("let it go").
 pub fn let_go(id: u64) {
-    cur(|s| { s.sent.retain(|o| o.id != id); s.dirty = true; });
+    cur(|s| { s.sent.retain(|o| o.id != id && !o.was.contains(&id)); s.dirty = true; });
 }
 
 /// Send an expired request of ours again, as a new one.
 pub fn send_again(id: u64) -> Result<String, String> {
-    let o = cur(|s| s.sent.iter().find(|o| o.id == id).cloned()).flatten().ok_or("no such request")?;
+    let o = cur(|s| find_sent(s, id).map(|i| s.sent[i].clone())).flatten().ok_or("no such request")?;
     let r = send_packet(&o.to, &o.session, &o.text, &o.from_session, o.packet.clone())?;
     let_go(id);
     Ok(r)
@@ -3389,7 +3551,11 @@ pub fn send_again(id: u64) -> Result<String, String> {
 
 /// Days until a request of ours expires, from day 12 of 14 while it's still open (None before that).
 pub fn expires_in(o: &Outgoing) -> Option<u64> {
-    if o.status().done() || o.status() == Status::Replied { return None }
+    if !o.status().is_open() || o.status() == Status::Replied { return None }
+    if o.expires_at > 0 {
+        let left = o.expires_at.saturating_sub(now());
+        return (left <= 2 * 86400).then(|| left.div_ceil(86400));
+    }
     let age = now().saturating_sub(o.ts);
     (age >= REQUEST_LIFE - 2 * 86400).then(|| (REQUEST_LIFE.saturating_sub(age)).div_ceil(86400))
 }
@@ -3466,6 +3632,14 @@ fn route(s: &State, root: &Path, text: &str, to: &str) -> Vec<(String, String, S
     let names: Vec<String> = words.iter().flat_map(|w| w.split(['.', '/'])).filter(|w| w.len() > 2).map(String::from).collect();
     let file_hit = |f: &str| paths.iter().any(|p| f == p.as_str() || f.ends_with(&format!("/{p}")) || p.ends_with(&format!("/{f}")));
     let (want_login, want_sess) = to.split_once('/').unwrap_or((to, ""));
+    let want_login = if want_login.is_empty() {
+        String::new()
+    } else {
+        match resolve_peer(s, want_login) {
+            Ok(l) => l,
+            Err(_) => return vec![],
+        }
+    };
     let now = now();
     let mut scored: Vec<(i64, String, String, String)> = vec![];
     for p in s.peers.values().filter(|p| p.joined && p.login != s.me) {
@@ -3517,14 +3691,24 @@ pub fn ask_team(session: &str, cwd: &Path, question: &str, to: &str, deep: bool)
     let to = to.trim().trim_start_matches('@');
     with(&repo, |s| {
         if s.key.is_none() { return "error: you're not in the team yet: waiting to be let in".into() }
-        let found = route(s, &root, question, to);
+        let resolved_to = if to.is_empty() {
+            String::new()
+        } else {
+            let (raw_login, want_sess) = to.split_once('/').unwrap_or((to, ""));
+            let login = match resolve_peer(s, raw_login) {
+                Ok(l) => l,
+                Err(e) => return format!("error: {e}"),
+            };
+            if want_sess.is_empty() { login } else { format!("{login}/{want_sess}") }
+        };
+        let found = route(s, &root, question, &resolved_to);
         if found.is_empty() {
             let mut team: Vec<String> = s.peers.values().filter(|p| p.joined && p.login != s.me).flat_map(|p| p.sessions.iter().map(|(n, _, r)| {
                 let topic = p.details.get(n).map(|d| d.topic.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| r.clone());
                 format!("{}/{n}{}{}", p.login, if topic.is_empty() { String::new() } else { format!(": {topic}") }, if p.online { "" } else { " (offline)" })
             }).collect::<Vec<_>>()).collect();
             team.sort();
-            return if !to.is_empty() { format!("error: no teammate session {to}. Teammates: {}", team.join("; ")) }
+            return if !resolved_to.is_empty() { format!("error: no teammate session {resolved_to}. Teammates: {}", team.join("; ")) }
                 else if team.is_empty() { "error: nobody else is in this team yet".into() }
                 else { format!("error: couldn't tell who owns that: nobody is changing or using what the question names. Name the file or function, or pass to=\"login/session\". Teammates: {}", team.join("; ")) };
         }
@@ -3593,7 +3777,8 @@ pub fn ask_review(repo: &str, session: &str, owner: &str, text: &str) -> Result<
 pub fn ask_person_agent(to: &str, session: &str, question: &str) -> Result<String, String> {
     cur(|s| {
         if s.key.is_none() { return Err("you're not in the team yet".to_string()) }
-        if !s.peers.get(to).is_some_and(|p| p.sessions.iter().any(|(n, _, _)| n == session)) { return Err(format!("{to} has no session {session}")) }
+        let to = resolve_peer(s, to)?;
+        if !s.peers.get(&to).is_some_and(|p| p.sessions.iter().any(|(n, _, _)| n == session)) { return Err(format!("{to} has no session {session}")) }
         s.next_id += 1;
         let id = s.next_id;
         s.outbox.push(json!({"id": id, "to": to, "session": session, "kind": "q", "from_session": "", "text": question, "ts": now()}));
@@ -3703,6 +3888,10 @@ pub fn act(from: &str, id: u64, action: Action) -> Result<Option<(String, String
     }
 }
 
+fn find_sent(s: &State, id: u64) -> Option<usize> {
+    s.sent.iter().position(|o| o.id == id || o.was.contains(&id))
+}
+
 /// Put a request of ours back on the line if it isn't there (not once it's been answered).
 /// It leaves the outbox only once they've acked past its id, and they drop any id at or below
 /// that, so it goes under a new id; `was` tells them, so one they still hold isn't doubled.
@@ -3711,21 +3900,63 @@ pub fn resend(id: u64) -> Result<(), String> {
 }
 
 fn resend_locked(s: &mut State, id: u64) -> Result<(), String> {
-    let i = s.sent.iter().position(|o| o.id == id).ok_or("no such request")?;
+    let i = find_sent(s, id).ok_or("no such request")?;
     let o = s.sent[i].clone();
-    if o.status().done() { return Err(format!("it was already {}", o.status().as_str())) }
-    if s.outbox.iter().any(|m| m["id"].as_u64() == Some(id)) { return Ok(()) }
+    if !o.status().is_open() { return Err(format!("it was already {}", o.status().as_str())) }
+    if s.outbox.iter().any(|m| m["id"].as_u64() == Some(o.id)) { return Ok(()) }
     s.next_id += 1;
     let new = s.next_id;
     let mut was = o.was.clone();
-    was.push(id);
+    was.push(o.id);
     let mut m = json!({"id": new, "to": o.to, "session": o.session, "text": o.text, "from_session": o.from_session, "ts": o.ts, "was": was});
     if o.packet.is_object() { m["packet"] = o.packet.clone() }
+    if o.expires_at > 0 { m["expires_at"] = json!(o.expires_at) }
     s.outbox.push(m);
     s.sent[i].id = new;
     s.sent[i].was = was;
     s.dirty = true;
     Ok(())
+}
+
+/// Edit the text (and optionally handover packet) of an open request of ours.
+pub fn amend(id: u64, text: &str, packet: Option<Value>) -> Result<String, String> {
+    cur(|s| amend_locked(s, id, text, packet)).unwrap_or_else(|| Err("team mode is off".into()))
+}
+
+fn amend_locked(s: &mut State, id: u64, text: &str, packet: Option<Value>) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() { return Err("amended text cannot be empty".into()) }
+    let i = find_sent(s, id).ok_or("no such request")?;
+    if !s.sent[i].status().is_open() { return Err(format!("it was already {}", s.sent[i].status().as_str())) }
+    let (old_id, to) = (s.sent[i].id, s.sent[i].to.clone());
+    // a pre-0.2.10 peer keeps the old text on a resend, so for them: take the old one back, send a fresh one
+    let fresh = !knows_done(s, &to);
+    if fresh && !knows_status(s, &to) { return Err(format!("{to}'s qh is too old to change a request; withdraw isn't possible either")) }
+    let mut was = s.sent[i].was.clone();
+    was.push(old_id);
+    if fresh {
+        s.next_id += 1;
+        let mut w = json!({"id": s.next_id, "to": to, "kind": "w", "re": old_id, "ts": now()});
+        if was.len() > 1 { w["was"] = json!(was[..was.len() - 1]); }
+        s.outbox.push(w);
+    }
+    s.next_id += 1;
+    let new_id = s.next_id;
+    s.sent[i].id = new_id;
+    s.sent[i].was = was.clone();
+    s.sent[i].text = text.to_string();
+    if let Some(pk) = packet {
+        s.sent[i].packet = if pk.is_object() { pk } else { Value::Null };
+    }
+    s.outbox.retain(|m| m["id"].as_u64() != Some(old_id));
+    let o = &s.sent[i];
+    let mut m = json!({"id": new_id, "to": o.to, "session": o.session, "text": o.text, "from_session": o.from_session, "ts": o.ts});
+    if !fresh { m["was"] = json!(was); }
+    if o.packet.is_object() { m["packet"] = o.packet.clone() }
+    if o.expires_at > 0 { m["expires_at"] = json!(o.expires_at) }
+    s.outbox.push(m);
+    s.dirty = true;
+    Ok(format!("amended #{new_id} to {}/{}{}", o.to, o.session, if fresh { " (their qh is older, so it replaces the old request as a new one)" } else { "" }))
 }
 
 /// Take a request of ours back: it leaves their list (or never reaches it).
@@ -3734,21 +3965,45 @@ pub fn withdraw(id: u64) -> Result<(), String> {
 }
 
 fn withdraw_locked(s: &mut State, id: u64) -> Result<(), String> {
-    {
-        let o = s.sent.iter_mut().find(|o| o.id == id).ok_or("no such request")?;
-        if o.status().done() { return Err(format!("it was already {}", o.status().as_str())) }
-        o.history.push((Status::Withdrawn, now()));
-        let to = o.to.clone();
-        // still in our outbox doesn't mean they lack it (a waiting request stays unacked so a
-        // restart can't lose it), so always tell them; it's a no-op if it never reached them
-        s.outbox.retain(|m| m["id"].as_u64() != Some(id));
-        if knows_status(s, &to) { // an older qh would show the notice as a new, empty request
-            s.next_id += 1;
-            s.outbox.push(json!({"id": s.next_id, "to": to, "kind": "w", "re": id, "ts": now()}));
-        }
-        s.dirty = true;
-        Ok(())
+    let i = find_sent(s, id).ok_or("no such request")?;
+    let o = &mut s.sent[i];
+    if !o.status().is_open() { return Err(format!("it was already {}", o.status().as_str())) }
+    let (cur_id, to, was) = (o.id, o.to.clone(), o.was.clone());
+    o.history.push((Status::Withdrawn, now()));
+    // still in our outbox doesn't mean they lack it (a waiting request stays unacked so a
+    // restart can't lose it), so always tell them; it's a no-op if it never reached them
+    s.outbox.retain(|m| m["id"].as_u64() != Some(cur_id));
+    if knows_status(s, &to) { // an older qh would show the notice as a new, empty request
+        s.next_id += 1;
+        let mut w = json!({"id": s.next_id, "to": to, "kind": "w", "re": cur_id, "ts": now()});
+        if !was.is_empty() { w["was"] = json!(was); }
+        s.outbox.push(w);
     }
+    s.dirty = true;
+    Ok(())
+}
+
+/// Expire an open request of ours now: withdraws it from their list and marks it expired locally.
+pub fn expire(id: u64) -> Result<String, String> {
+    cur(|s| expire_one_locked(s, id)).unwrap_or_else(|| Err("team mode is off".into()))
+}
+
+fn expire_one_locked(s: &mut State, id: u64) -> Result<String, String> {
+    let i = find_sent(s, id).ok_or("no such request")?;
+    let o = &mut s.sent[i];
+    if !o.status().is_open() { return Err(format!("it was already {}", o.status().as_str())) }
+    let (cur_id, to, was) = (o.id, o.to.clone(), o.was.clone());
+    let t = now();
+    o.history.push((Status::Expired, t));
+    s.outbox.retain(|m| m["id"].as_u64() != Some(cur_id));
+    if knows_status(s, &to) {
+        s.next_id += 1;
+        let mut w = json!({"id": s.next_id, "to": to, "kind": "w", "re": cur_id, "ts": t});
+        if !was.is_empty() { w["was"] = json!(was); }
+        s.outbox.push(w);
+    }
+    s.dirty = true;
+    Ok(format!("expired #{cur_id} to {to}"))
 }
 
 /// Things waiting in connected projects other than the one on screen: (repo, count).
@@ -4588,12 +4843,13 @@ fn say_locked(repo: &str, _s: &mut State, hooks: &Hooks, text: String) {
 /// A teammate's session conversation, oldest first: (role, text).
 pub fn transcript_rows(login: &str, session: &str) -> Vec<(String, String)> {
     cur(|s| {
+        let login = resolve_peer(s, login).ok()?;
         // on screen (or just read): keep it current over the line
         match &mut s.watching {
-            Some((l, n, at)) if l == login && n == session => *at = Instant::now(),
-            w => *w = Some((login.to_string(), session.to_string(), Instant::now())),
+            Some((l, n, at)) if *l == login && n == session => *at = Instant::now(),
+            w => *w = Some((login.clone(), session.to_string(), Instant::now())),
         }
-        s.peers.get(login).and_then(|p| p.transcripts.get(session)).cloned()
+        s.peers.get(&login).and_then(|p| p.transcripts.get(session)).cloned()
     }).flatten().unwrap_or_default()
 }
 
@@ -4610,7 +4866,8 @@ pub fn sessions() -> Vec<(String, String, String)> {
 }
 
 pub fn transcript(login: &str, session: &str) -> Result<String, String> {
-    let t = transcript_rows(login, session);
+    let login = resolve_name(login)?;
+    let t = transcript_rows(&login, session);
     if t.is_empty() { return Err(format!("no messages in {login} / {session} yet")) }
     let body: Vec<String> = t.iter().map(|(r, x)| format!("{} {x}", if r == "user" { "▸" } else { "◂" })).collect();
     Ok(format!("{login} / {session} · last {} messages · read-only\n{}", t.len(), body.join("\n")))
@@ -5484,17 +5741,15 @@ fn take_file_reply(repo: &str, from: &str, v: &Value) {
 fn file_request(cwd: &Path, to: &str, mut req: Value) -> Result<(String, String), String> {
     let (_, repo) = repo_of(cwd).ok_or("this folder isn't a team project")?;
     if !running_for(&repo) { return Err("team mode is off for this project".into()) }
-    let to = to.trim().trim_start_matches('@').split('/').next().unwrap_or("").to_string();
-    let (me, key, peer_key) = with(&repo, |s| -> Result<_, String> {
+    let raw = to.trim().trim_start_matches('@').split('/').next().unwrap_or("");
+    let (to, me, key, peer_key) = with(&repo, |s| -> Result<_, String> {
         let key = s.key.ok_or("you're not in the team yet: waiting to be let in")?;
-        let mut team: Vec<&str> = s.peers.values().filter(|p| p.joined && p.login != s.me).map(|p| p.login.as_str()).collect();
-        team.sort();
-        let p = s.peers.get(&to).filter(|p| p.joined && to != s.me)
-            .ok_or_else(|| format!("no teammate {to}. Teammates: {}", if team.is_empty() { "nobody yet".into() } else { team.join(", ") }))?;
+        let to = resolve_peer(s, raw)?;
+        let p = s.peers.get(&to).ok_or_else(|| format!("no teammate {to}"))?;
         if p.roles.get(&s.me).is_some_and(|r| r == "viewer") {
             return Err(format!("{to} has you as view only: their files aren't shared with you"));
         }
-        Ok((s.me.clone(), key, p.pub_key.clone()))
+        Ok((to, s.me.clone(), key, p.pub_key.clone()))
     }).ok_or("team mode is off for this project")??;
     if !LINES.lock().unwrap().as_ref().is_some_and(|l| l.contains_key(&peer_key)) {
         return Err(format!("no direct line to {to} right now (offline, or not reachable yet), so their working copy can't be read. \
@@ -6253,7 +6508,7 @@ pub(crate) mod tests {
 
     fn state(me: &str) -> State {
         State {
-            repo: "o/r".into(), me: me.into(), peers: HashMap::new(), error: String::new(), key: None, outbox: vec![], next_id: 0, sent: vec![], fyi: vec![], last_open: 0, away_until: 0,
+            repo: "o/r".into(), me: me.into(), peers: HashMap::new(), error: String::new(), key: None, outbox: vec![], next_id: 0, sent: vec![], active_req: HashMap::new(), fyi: vec![], last_open: 0, away_until: 0,
             seen: HashMap::new(), pending: vec![], roles: HashMap::new(), approved: vec![], asking: vec![], invites: HashMap::new(),
             epoch: 0, removed: vec![], admins: HashMap::new(), pins: HashMap::new(), gh_login: me.into(), git_ms: HashMap::new(),
             asked_github: HashMap::new(), warned: vec![], my_sha: String::new(),
@@ -7560,6 +7815,184 @@ pub(crate) mod tests {
     fn peer(login: &str, sessions: &[&str], online: bool) -> Peer {
         Peer { login: login.into(), online, joined: true, ts: now(), qh: crate::update::VERSION.into(),
                sessions: sessions.iter().map(|s| (s.to_string(), "idle".into(), String::new())).collect(), ..Default::default() }
+    }
+
+    fn peer_at(login: &str, qh: &str) -> Peer {
+        let mut p = peer(login, &["main"], true);
+        (p.qh, p.pub_key) = (qh.into(), format!("{login}key"));
+        p
+    }
+
+    fn sent_one(to: &str, id: u64) -> Outgoing {
+        Outgoing { id, to: to.into(), session: "main".into(), text: "old".into(), kind: "handover".into(),
+                   history: vec![(Status::Queued, now()), (Status::Delivered, now())], ts: now(), ..Default::default() }
+    }
+
+    #[test]
+    fn loose_names_resolve_exact_then_unique_prefix() {
+        let team = ["alice", "Alfred", "bob"];
+        assert_eq!(resolve_in("Alice", team), Ok("alice".into()), "case doesn't matter");
+        assert_eq!(resolve_in(" @bo ", team), Ok("bob".into()), "@ and spaces dropped, unique prefix");
+        assert!(resolve_in("al", team).unwrap_err().contains("ambiguous"), "two hits: say so");
+        assert!(resolve_in("carol", team).unwrap_err().contains("Teammates: Alfred, alice, bob"));
+        assert!(resolve_in("", team).unwrap_err().starts_with("no teammate given"));
+        assert!(resolve_in("x", []).unwrap_err().contains("nobody else"));
+        // an exact name wins even when it's also a prefix of another
+        assert_eq!(resolve_in("al", ["al", "alice"]), Ok("al".into()));
+        // only joined teammates, never me
+        let mut s = state("alice");
+        s.peers.insert("alex".into(), Peer { joined: false, ..peer("alex", &[], true) });
+        s.peers.insert("bob".into(), peer("bob", &[], true));
+        s.peers.insert("alice".into(), peer("alice", &[], true));
+        assert_eq!(resolve_peer(&s, "a").unwrap_err(), "no teammate a. Teammates: bob");
+        assert_eq!(resolve_peer(&s, "B"), Ok("bob".into()));
+    }
+
+    #[test]
+    fn done_is_its_own_word_and_ends_a_request() {
+        assert_eq!(Status::parse("done"), Some(Status::Done));
+        assert_eq!(Status::Done.as_str(), "done");
+        assert!(Status::Done.is_terminal() && !Status::Done.is_open());
+        // accepted is neither: it can't be changed any more, but it isn't over yet
+        assert!(!Status::Accepted.is_open() && !Status::Accepted.is_terminal());
+        for st in [Status::Queued, Status::Delivered, Status::Seen, Status::Replied] { assert!(st.is_open()) }
+    }
+
+    #[test]
+    fn send_takes_a_loose_name_and_an_expiry_and_shows_the_id() {
+        let mut s = state("alice");
+        s.key = Some([1; 32]);
+        s.peers.insert("bobby".into(), peer("bobby", &["main"], true));
+        let exp = now() + 600;
+        let (_, msg) = send_packet_locked(&mut s, "Bob", "main", "do it", "", Value::Null, exp).unwrap();
+        let id = s.sent[0].id;
+        assert!(msg.contains(&format!("#{id}")) && msg.contains("expires"), "{msg}");
+        assert_eq!((s.sent[0].to.as_str(), s.sent[0].expires_at), ("bobby", exp));
+        assert_eq!(s.outbox[0]["expires_at"].as_u64(), Some(exp));
+        // no expiry: the field stays off the wire, as 0.2.9 sends it
+        send_packet_locked(&mut s, "bobby", "main", "again", "", Value::Null, 0).unwrap();
+        assert!(s.outbox[1].get("expires_at").is_none());
+        let list = list_outgoing_locked(&mut s, Some("bob"));
+        assert!(list.lines().next().unwrap().starts_with(&format!("#{}  bobby/main  queued", id + 1)), "{list}");
+        assert_eq!(list.lines().count(), 2);
+        assert_eq!(list_outgoing_locked(&mut state("x"), None), "no requests sent yet");
+    }
+
+    #[test]
+    fn amend_updates_in_place_for_new_peers_and_replaces_for_old_ones() {
+        let mut s = state("alice");
+        s.peers.insert("bob".into(), peer_at("bob", "0.2.10"));
+        s.sent.push(sent_one("bob", 5));
+        s.outbox.push(json!({"id": 5, "to": "bob", "session": "main", "text": "old"}));
+        s.next_id = 5;
+        amend_locked(&mut s, 5, "new words", None).unwrap();
+        assert_eq!((s.sent[0].id, s.sent[0].was.clone(), s.sent[0].text.as_str()), (6, vec![5], "new words"));
+        assert_eq!(s.outbox.len(), 1, "the old one leaves the outbox");
+        assert_eq!((s.outbox[0]["id"].as_u64(), s.outbox[0]["was"].clone()), (Some(6), json!([5])));
+        // the old id still finds it
+        amend_locked(&mut s, 5, "third", None).unwrap();
+        assert_eq!(s.sent[0].was, vec![5, 6]);
+        assert!(amend_locked(&mut s, 7, "  ", None).is_err(), "empty text");
+        // a 0.2.9 peer ignores text on a resend: withdraw the old card, send a new one with no `was`
+        let mut s = state("alice");
+        s.peers.insert("carl".into(), peer_at("carl", "0.2.9"));
+        s.sent.push(sent_one("carl", 9));
+        s.next_id = 9;
+        let msg = amend_locked(&mut s, 9, "new", None).unwrap();
+        assert!(msg.contains("older"), "{msg}");
+        assert_eq!((s.outbox[0]["kind"].as_str(), s.outbox[0]["re"].as_u64()), (Some("w"), Some(9)));
+        assert!(s.outbox[1].get("was").is_none() && s.outbox[1]["text"] == "new");
+        // older than status messages: nothing can take it back, so refuse
+        let mut s = state("alice");
+        s.peers.insert("dan".into(), peer_at("dan", "0.2.5"));
+        s.sent.push(sent_one("dan", 1));
+        assert!(amend_locked(&mut s, 1, "new", None).unwrap_err().contains("too old"));
+        // answered: no amending
+        let mut s = state("alice");
+        s.peers.insert("bob".into(), peer_at("bob", "0.2.10"));
+        s.sent.push(sent_one("bob", 1));
+        s.sent[0].history.push((Status::Accepted, now()));
+        assert_eq!(amend_locked(&mut s, 1, "new", None).unwrap_err(), "it was already accepted");
+    }
+
+    #[test]
+    fn an_amend_changes_the_card_they_hold() {
+        let repo = format!("req/amend{}", std::process::id());
+        let mut bob = state("bob");
+        bob.repo = repo.clone();
+        bob.pending = vec![Incoming { from: "alice".into(), id: 5, text: "old".into(), kind: "handover".into(), ..Default::default() }];
+        bob.seen.insert("alice".into(), 5);
+        STATES.lock().unwrap().get_or_insert_with(HashMap::new).insert(repo.clone(), bob);
+        let mut p = peer("alice", &["main"], true);
+        p.outbox = vec![json!({"id": 6, "to": "bob", "session": "main", "text": "new", "was": [5], "ts": now(), "expires_at": 99})];
+        take_in(&repo, &"bob".to_string(), None, p, &quiet(), &mut false);
+        let card = with(&repo, |s| (s.pending.len(), s.pending[0].id, s.pending[0].text.clone(), s.pending[0].expires_at)).unwrap();
+        assert_eq!(card, (1, 6, "new".into(), 99), "same card, new words, no second one");
+        STATES.lock().unwrap().as_mut().unwrap().remove(&repo);
+    }
+
+    #[test]
+    fn expire_now_and_by_time_tell_them_and_end_it() {
+        let mut s = state("alice");
+        s.peers.insert("bob".into(), peer_at("bob", "0.2.10"));
+        s.sent.push(sent_one("bob", 3));
+        s.sent[0].was = vec![2];
+        s.outbox.push(json!({"id": 3, "to": "bob"}));
+        s.next_id = 3;
+        expire_one_locked(&mut s, 2).unwrap();
+        assert_eq!(s.sent[0].status(), Status::Expired);
+        assert_eq!(s.outbox.len(), 1);
+        assert_eq!((s.outbox[0]["kind"].as_str(), s.outbox[0]["re"].as_u64(), s.outbox[0]["was"].clone()), (Some("w"), Some(3), json!([2])));
+        assert!(expire_one_locked(&mut s, 3).unwrap_err().contains("already expired"));
+        // a custom expiry runs out by itself; one without keeps the two weeks
+        let mut s = state("alice");
+        s.peers.insert("bob".into(), peer_at("bob", "0.2.10"));
+        s.sent.push(Outgoing { expires_at: now() - 1, ..sent_one("bob", 1) });
+        s.sent.push(sent_one("bob", 2));
+        expire_locked(&mut s);
+        assert_eq!((s.sent[0].status(), s.sent[1].status()), (Status::Expired, Status::Delivered));
+        assert!(s.outbox.iter().any(|m| m["kind"] == "w" && m["re"] == 1));
+        // and on their side the card goes when its own time is up
+        let mut b = state("bob");
+        b.peers.insert("alice".into(), peer_at("alice", "0.2.10"));
+        b.pending = vec![Incoming { from: "alice".into(), id: 7, ts: now(), expires_at: now() - 1, history: vec![(Status::Delivered, now())], ..Default::default() },
+                         Incoming { from: "alice".into(), id: 8, ts: now(), history: vec![(Status::Delivered, now())], ..Default::default() }];
+        assert_eq!(expire_locked(&mut b), vec![("alice".to_string(), 7)]);
+    }
+
+    #[test]
+    fn a_finished_request_says_done_to_new_peers_and_dms_old_ones() {
+        let repo = format!("req/done{}", std::process::id());
+        let mut s = state("bob");
+        s.repo = repo.clone();
+        s.peers.insert("alice".into(), peer_at("alice", "0.2.10"));
+        s.active_req.insert("main".into(), ("alice".into(), 4));
+        STATES.lock().unwrap().get_or_insert_with(HashMap::new).insert(repo.clone(), s);
+        request_done_in(&repo, "main", "alice", "build it", "built it, tests pass");
+        let m = with(&repo, |s| { assert!(s.active_req.is_empty()); s.outbox.last().cloned() }).unwrap().unwrap();
+        assert_eq!((m["status"].as_str(), m["re"].as_u64(), m["text"].as_str()), (Some("done"), Some(4), Some("built it, tests pass")));
+        // a 0.2.9 peer would drop "done": no status, the DM path instead (no secret here, so it only logs)
+        with(&repo, |s| { s.peers.get_mut("alice").unwrap().qh = "0.2.9".into(); s.active_req.insert("main".into(), ("alice".into(), 5)); s.outbox.clear(); });
+        request_done_in(&repo, "main", "alice", "build it", "ok");
+        assert!(with(&repo, |s| s.outbox.iter().all(|m| m["status"] != "done")).unwrap());
+        STATES.lock().unwrap().as_mut().unwrap().remove(&repo);
+    }
+
+    #[test]
+    fn done_news_lands_on_our_line_and_a_late_open_status_cant_reopen_it() {
+        let repo = format!("req/donein{}", std::process::id());
+        let mut a = state("alice");
+        a.repo = repo.clone();
+        a.sent.push(Outgoing { history: vec![(Status::Queued, now()), (Status::Accepted, now())], ..sent_one("bob", 6) });
+        a.sent[0].was = vec![5];
+        STATES.lock().unwrap().get_or_insert_with(HashMap::new).insert(repo.clone(), a);
+        let mut p = peer("bob", &["main"], true);
+        p.outbox = vec![json!({"id": 10, "to": "alice", "kind": "s", "re": 5, "status": "done", "text": "shipped", "ts": now()}),
+                        json!({"id": 11, "to": "alice", "kind": "s", "re": 6, "status": "seen", "text": "", "ts": now()})];
+        take_in(&repo, &"alice".to_string(), None, p, &quiet(), &mut false);
+        let (st, reply) = with(&repo, |s| (s.sent[0].status(), s.sent[0].reply.clone())).unwrap();
+        assert_eq!((st, reply.as_str()), (Status::Done, "shipped"));
+        STATES.lock().unwrap().as_mut().unwrap().remove(&repo);
     }
 
     #[test]

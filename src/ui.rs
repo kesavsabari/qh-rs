@@ -127,6 +127,8 @@ const SUBCOMMANDS: &[(&str, &str)] = &[
     ("/team group <name> <login> <login>…", "a private group chat: only its members can read it"),
     ("/team group", "your groups"),
     ("/team link", "how each teammate is reached: lan, relay or git, round trip, and why not"),
+    ("/team sent", "requests you sent and where each stands"),
+    ("/team amend <id> <text>", "edit an open request you sent"),
     ("/team withdraw", "take back a request you sent that isn't answered yet"),
     ("/answers auto", "teammates' agents ask yours; up to 20 answers an hour"),
     ("/answers ask", "you allow each question first"),
@@ -778,7 +780,10 @@ fn expand_mentions(line: &str) -> String {
     let mut named: Vec<String> = vec![];
     for w in line.split_whitespace().filter_map(|w| w.strip_prefix('@')) {
         let login = w.trim_end_matches(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'));
-        if let Some((who, _, seen, sessions, role)) = people.iter().find(|p| p.0.eq_ignore_ascii_case(login)) {
+        let hit = if !w.contains(['/', '\\']) && !login.is_empty() {
+            crate::team::resolve_name(login).ok().and_then(|who| people.iter().find(|p| p.0 == who))
+        } else { None };
+        if let Some((who, _, seen, sessions, role)) = hit {
             if !named.contains(who) {
                 named.push(who.clone());
                 out += &format!("\n\n<teammate login=\"{who}\" role=\"{role}\" status=\"{seen}\" sessions=\"{}\">\n\
@@ -847,7 +852,20 @@ pub fn tool_title(tool: &str, a: &Value) -> String {
         "scroll" => format!("↕ scroll {}", if s("direction").is_empty() { "down".into() } else { s("direction") }),
         "back" | "screenshot" | "snapshot" | "list_sessions" => format!("· {tool}"),
         "send_message" => format!("→ {}: {}", s("to"), one(s("text"), 90)),
-        "tell_team" => format!("→ @{}: {}", s("to").trim_start_matches('@'), one(s("text"), 90)),
+        "tell_team" => {
+            let id = a["id"].as_u64().map(|n| n.to_string()).unwrap_or_else(|| s("id").trim_start_matches('#').to_string());
+            match s("action").trim().to_lowercase().as_str() {
+                "list" => {
+                    let to = s("to");
+                    let to = to.trim().trim_start_matches('@');
+                    if to.is_empty() { "· team sent".into() } else { format!("· team sent @{to}") }
+                }
+                "amend" => format!("✎ amend #{id}: {}", one(s("text"), 80)),
+                "cancel" | "withdraw" => format!("· withdraw #{id}"),
+                "expire" => format!("· expire #{id}"),
+                _ => format!("→ @{}: {}", s("to").trim_start_matches('@'), one(s("text"), 90)),
+            }
+        }
         "read_team_file" => format!("▤ @{}:{}", s("to").trim_start_matches('@'), s("path")),
         "qh_status" => "· status".to_string(),
         "promise" => format!("⚑ counts on {}: {}", s("name"), one(s("text"), 80)),
@@ -2673,14 +2691,27 @@ Type /team create to put it on GitHub (private) and invite friends by their GitH
                         _ => self.err(&a, "usage: /team open <who> <session>"),
                     }
                 }
+                "sent" => self.note(&a, crate::team::list_outgoing(None)),
+                _ if arg.starts_with("sent ") => self.note(&a, crate::team::list_outgoing(Some(arg[5..].trim()))),
+                "amend" => self.err(&a, "usage: /team amend <id> <text>"),
+                _ if arg.starts_with("amend ") => {
+                    let mut w = arg[6..].trim().splitn(2, char::is_whitespace);
+                    match (w.next().and_then(|x| x.trim_start_matches('#').parse::<u64>().ok()), w.next().map(str::trim)) {
+                        (Some(id), Some(text)) if !text.is_empty() => match crate::team::amend(id, text, None) {
+                            Ok(msg) => self.note(&a, msg),
+                            Err(e) => self.err(&a, e),
+                        },
+                        _ => self.err(&a, "usage: /team amend <id> <text>"),
+                    }
+                }
                 "withdraw" => {
-                    let all: Vec<(String, String)> = crate::team::outgoing().into_iter().filter(|o| !o.status().done())
-                        .map(|o| (format!("withdraw {}", o.id), format!("{} · {}: {}", o.to, o.status().as_str(), o.text.chars().take(60).collect::<String>())))
+                    let all: Vec<(String, String)> = crate::team::outgoing().into_iter().filter(|o| o.status().is_open())
+                        .map(|o| (format!("withdraw {}", o.id), format!("#{} {} · {}: {}", o.id, o.to, o.status().as_str(), o.text.chars().take(60).collect::<String>())))
                         .collect();
                     if all.is_empty() { return self.note(&a, "nothing of yours is waiting to withdraw"); }
                     self.picker = Some(picker("take back which request?", "/team", all));
                 }
-                _ if arg.starts_with("withdraw ") => match arg[9..].trim().parse::<u64>() {
+                _ if arg.starts_with("withdraw ") => match arg[9..].trim().trim_start_matches('#').parse::<u64>() {
                     Ok(id) => match crate::team::withdraw(id) {
                         Ok(()) => self.note(&a, "withdrawn: it leaves their list"),
                         Err(e) => self.err(&a, e),
@@ -2756,7 +2787,10 @@ Type /team create to put it on GitHub (private) and invite friends by their GitH
                     self.picker = Some(picker("team settings", "/team", all));
                 }
                 _ if arg.starts_with("person ") => {
-                    let who = arg[7..].trim();
+                    let who = match crate::team::resolve_name(arg[7..].trim()) {
+                        Ok(w) => w,
+                        Err(e) => return self.err(&a, e),
+                    };
                     let Some((_, _, _, sessions, role)) = crate::team::people().into_iter().find(|p| p.0 == who) else {
                         return self.err(&a, format!("no teammate {who}"));
                     };

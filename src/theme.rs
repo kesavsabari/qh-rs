@@ -35,6 +35,10 @@ pub fn ember() -> Color { pick((110, 40, 20), Color::Red) }
 /// Diffs keep their meaning colours.
 pub fn added() -> Color { pick((120, 190, 120), Color::Green) }
 pub fn removed() -> Color { pick((220, 110, 100), Color::Red) }
+/// Tints behind changed lines, and the band behind your own messages.
+pub fn added_bg() -> Color { pick((28, 52, 32), Color::Reset) }
+pub fn removed_bg() -> Color { pick((64, 30, 28), Color::Reset) }
+pub fn band() -> Color { pick((44, 44, 41), Color::Reset) }
 
 pub fn fg(c: Color) -> Style { Style::new().fg(c) }
 pub fn bold(c: Color) -> Style { Style::new().fg(c).add_modifier(Modifier::BOLD) }

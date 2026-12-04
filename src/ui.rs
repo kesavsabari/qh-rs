@@ -187,6 +187,7 @@ enum Item {
     Err(String),
     Tool { title: String, args: String, result: String, open: bool },
     Side { title: String, body: String, open: bool },
+    Foot(String), // "worked for 12s" under a finished turn
 }
 
 #[derive(Default)]
@@ -365,6 +366,8 @@ struct App {
     team_view: Option<crate::teamview::TeamView>, // Ctrl+T overview
     tick_seen: u64, // the team's generation at the last idle redraw
     tick_at: Instant,
+    /// per session: when its current turn started, what it's doing, how much it has written
+    clocks: HashMap<String, Clock>,
     outside: Option<Vec<String>>, // a terminal step with the UI suspended: ["create", friends…] or ["join", repo]
     // the two spaces Ctrl+Space flips between: the last personal project and the last team one
     last_personal: std::path::PathBuf,
@@ -651,9 +654,10 @@ pub fn run(hub: Arc<Hub>, tx: Sender<Ui>, rx: Receiver<Ui>) -> std::io::Result<(
             break Err(e);
         }
         let drawn = Instant::now();
-        // the map animates, so it redraws on a timer; otherwise wait for something to happen
-        if app.map.is_some() {
-            match rx.recv_timeout(FRAME * 3) {
+        // the map and a working tab's spinner animate, so they redraw on a timer; otherwise wait for something to happen
+        if app.map.is_some() || app.busy() {
+            // the spinner needs ~10 frames a second, not the map's 20
+            match rx.recv_timeout(if app.map.is_some() { FRAME * 3 } else { Duration::from_millis(100) }) {
                 Ok(x) => app.handle(x),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(_) => break Ok(()),
@@ -915,7 +919,7 @@ impl App {
     fn blank(hub: Arc<Hub>) -> App {
         App {
             project: std::path::PathBuf::new(),
-            hub, tx: None, views: HashMap::new(), side: None, next_side_id: 0, side_rect: Rect::default(), sel: None, screen: None,
+            hub, tx: None, views: HashMap::new(), side: None, next_side_id: 0, side_rect: Rect::default(), sel: None, screen: None, clocks: HashMap::new(),
             active: String::new(), grid: false, recent: vec![],
             log: VecDeque::new(), show_log: false, replies: false, input: vec![], cur: 0, chips: vec![], hist: vec![], hist_i: 0,
             confirms: VecDeque::new(), picker: None, secret: None, map: None,
@@ -1073,6 +1077,7 @@ impl App {
         for t in crate::team::take_alerts() {
             if self.notifier.team_event(mode) { crate::notify::send(mode, &t) }
         }
+        self.tick_clock(&name, &ev);
         match ev {
             Event::Token(t) => {
                 let v = self.view(&name);
@@ -1113,10 +1118,13 @@ impl App {
                 let v = self.view(&name);
                 let run = v.items.iter().rev().take_while(|i| matches!(i, Item::Tool { .. })).count();
                 let start = v.items.len() - run;
-                if let Some(Item::Tool { title, result: r, .. }) = v.items.iter_mut().skip(start)
+                if let Some(Item::Tool { title, result: r, args, .. }) = v.items.iter_mut().skip(start)
                     .find(|i| matches!(i, Item::Tool { result, .. } if result.is_empty())) {
-                    title.push_str(&format!("  → {}", result_hint(&tool, &result)));
+                    let mut hint = result_hint(&tool, &result);
+                    if hint == "done" && tool == "edit_file" { hint = edit_summary(args) }
+                    title.push_str(&format!("{HINT}{hint}"));
                     *r = if result.is_empty() { " ".into() } else { clip(&result, 4000) };
+                    if tool == "edit_file" { edit_line(args, &result) }
                 }
                 self.worktree_hint(&name);
             }
@@ -1169,7 +1177,7 @@ impl App {
                 s.view.streaming = false;
                 let first = result_hint(&tool, &result);
                 if !first.is_empty() {
-                    title.push_str(&format!("  → {first}"));
+                    title.push_str(&format!("{HINT}{first}"));
                 }
                 let res = if result.is_empty() { " ".into() } else { clip(&result, 4000) };
                 s.view.push(Item::Tool { title, args, result: res, open: false });
@@ -1803,6 +1811,7 @@ impl App {
         let a = self.active.clone();
         let Some(m) = self.hub.get(&a) else { return };
         self.view(&a).push(Item::User(line.to_string()));
+        self.start_clock(&a);
         if !self.chips.is_empty() {
             let imgs = std::mem::take(&mut self.chips);
             let (provider, model) = { let s = lock(&m.set); (s.provider.clone(), s.model.clone()) };
@@ -3059,11 +3068,8 @@ $ARGUMENTS is replaced by what you type after the command".into()
         let pc = if side_focused { theme::dim() } else if self.in_team_space() { theme::ink() } else { theme::orange() };
         let text_st = if side_focused { Style::new().fg(theme::dim()) } else { Style::new() };
         // what the active session is doing, on the input box where the eye already is
-        let doing = self.hub.get(&self.active).and_then(|m| match m.status() {
-            "working" if m.thinking.load(std::sync::atomic::Ordering::Relaxed) => Some(" ✻ thinking… "),
-            "working" | "waiting-model" => Some(" … working "),
-            _ => None,
-        });
+        // the chat's own spinner says what the active tab does; the box only flags a hidden pane's work
+        let doing: Option<&str> = None;
         let mut input_block = Block::new().borders(Borders::TOP | Borders::BOTTOM).border_style(theme::fg(theme::line()));
         if let Some(d) = doing {
             input_block = input_block.title(Span::styled(d, Style::new().fg(if side_focused { theme::dim() } else { theme::orange() })));
@@ -3618,8 +3624,106 @@ then it's `git push -u origin {branch}` and `gh pr create --fill`.");
 
     fn draw_chat(&mut self, f: &mut Frame, name: &str, area: Rect) {
         let replies = self.replies;
+        let spin = self.spinner(name);
+        let head = self.welcome(name, area.width.saturating_sub(2) as usize);
         let v = self.views.entry(name.to_string()).or_default();
-        draw_view(f, v, area, replies);
+        let area = match spin {
+            Some(line) if area.height > 4 => {
+                let [chat, gap, row] = Layout::vertical([Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)]).areas(area);
+                let _ = gap;
+                f.render_widget(Paragraph::new(line), Rect { x: row.x + 1, width: row.width.saturating_sub(1), ..row });
+                chat
+            }
+            _ => area,
+        };
+        draw_view(f, v, area, replies, head);
+    }
+
+    /// Turn clocks follow the session's events: started by the first sign of work, ended by Done
+    /// (which leaves a "worked for" line under the turn).
+    fn tick_clock(&mut self, name: &str, ev: &Event) {
+        let verb = match ev {
+            Event::Token(_) => "Writing",
+            Event::ToolCall { name: t, .. } => tool_verb(t),
+            Event::Done { .. } => {
+                if let Some(c) = self.clocks.remove(name) {
+                    let secs = c.start.elapsed().as_secs();
+                    if secs >= 2 {
+                        let tok = if c.chars >= 400 { format!(" · ↓ {} tokens", short_num(c.chars / 4)) } else { String::new() };
+                        self.view(name).push(Item::Foot(format!("✻ Worked for {}{tok}", dur(secs))));
+                    }
+                }
+                return;
+            }
+            _ => return,
+        };
+        let c = self.clocks.entry(name.to_string()).or_insert_with(|| Clock { start: Instant::now(), chars: 0, verb });
+        c.verb = verb;
+        if let Event::Token(t) = ev { c.chars += t.len() }
+    }
+
+    /// Some tab on screen is working: its spinner needs frames even when nothing arrives.
+    fn busy(&self) -> bool {
+        self.shown().iter().any(|n| self.hub.get(n).is_some_and(|m| matches!(m.status(), "working" | "waiting-model")))
+    }
+
+    /// Start a turn's clock now: you just sent something, and waiting for the model counts too.
+    fn start_clock(&mut self, name: &str) {
+        self.clocks.entry(name.to_string()).or_insert_with(|| Clock { start: Instant::now(), chars: 0, verb: "Thinking" });
+    }
+
+    /// `✻ Reading… (12s · ↓ 1.2k tokens · esc to stop)`, animated, while the session works.
+    fn spinner(&mut self, name: &str) -> Option<Line<'static>> {
+        let m = self.hub.get(name)?;
+        let working = matches!(m.status(), "working" | "waiting-model");
+        if !working {
+            self.clocks.remove(name);
+            return None;
+        }
+        let thinking = m.thinking.load(std::sync::atomic::Ordering::Relaxed);
+        let c = self.clocks.entry(name.to_string()).or_insert_with(|| Clock { start: Instant::now(), chars: 0, verb: "Thinking" });
+        let verb = if thinking { "Thinking" } else if m.status() == "waiting-model" { "Waiting for the model" } else { c.verb };
+        let ms = c.start.elapsed().as_millis();
+        const FRAMES: [&str; 10] = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"];
+        let glyph = FRAMES[(ms / 120 % FRAMES.len() as u128) as usize];
+        let tok = if c.chars > 0 { format!(" · ↓ {} tokens", short_num(c.chars / 4)) } else { String::new() };
+        // a soft pulse on the verb, so a long wait still looks alive
+        let hot = (ms / 600) % 2 == 0;
+        Some(Line::from(vec![
+            Span::styled(format!("{glyph} "), theme::fg(theme::orange())),
+            Span::styled(format!("{verb}…"), if hot { theme::fg(theme::orange()) } else { theme::fg(theme::ink2()) }),
+            Span::styled(format!(" ({}{tok} · esc to stop)", dur(c.start.elapsed().as_secs())), theme::fg(theme::dim())),
+        ]))
+    }
+
+    /// The box at the top of a fresh tab: what this is, where, and three ways in.
+    fn welcome(&self, name: &str, w: usize) -> Vec<Line<'static>> {
+        let Some(m) = self.hub.get(name) else { return vec![] };
+        let model = { let s = lock(&m.set); crate::providers::display(&s.provider, &s.model) };
+        let home = crate::config::home();
+        let cwd = m.cwd();
+        let cwd = cwd.strip_prefix(&home).map(|r| format!("~/{}", r.display())).unwrap_or_else(|_| cwd.display().to_string());
+        let rows = [
+            vec![Span::styled("✻ ", theme::fg(theme::orange())), Span::styled(format!("qh {}", crate::update::VERSION), theme::bold(theme::ink()))],
+            vec![Span::styled(format!("  {model} · {cwd}"), theme::fg(theme::ink2()))],
+            vec![Span::raw("")],
+            vec![Span::styled("  /help commands · Shift+Tab mode · @file attach · Ctrl+K everything", theme::fg(theme::dim()))],
+        ];
+        let inner = rows.iter().map(|r| r.iter().map(|s| tw(&s.content)).sum::<usize>()).max().unwrap_or(0) + 2;
+        let inner = inner.min(w.saturating_sub(2)).max(10);
+        let b = theme::fg(theme::line());
+        let mut v = vec![Line::styled(format!("╭{}╮", "─".repeat(inner)), b)];
+        for r in rows {
+            let used: usize = r.iter().map(|s| tw(&s.content)).sum();
+            let mut spans = vec![Span::styled("│ ", b)];
+            spans.extend(r);
+            spans.push(Span::raw(" ".repeat(inner.saturating_sub(used + 1))));
+            spans.push(Span::styled("│", b));
+            v.push(Line::from(spans));
+        }
+        v.push(Line::styled(format!("╰{}╯", "─".repeat(inner)), b));
+        v.push(Line::raw(""));
+        v
     }
 
     fn draw_side(&mut self, f: &mut Frame, area: Rect) {
@@ -3642,7 +3746,7 @@ then it's `git push -u origin {branch}` and `gh pr create --fill`.");
             Constraint::Length(3),
             Constraint::Length(1),
         ]).areas(inner);
-        draw_view(f, &mut s.view, chat, false);
+        draw_view(f, &mut s.view, chat, false, vec![]);
         let doing = if s.waiting {
             Some(" … waiting for GPU ")
         } else if s.running {
@@ -3692,7 +3796,7 @@ then it's `git push -u origin {branch}` and `gh pr create --fill`.");
     }
 }
 
-fn draw_view(f: &mut Frame, v: &mut View, area: Rect, replies: bool) {
+fn draw_view(f: &mut Frame, v: &mut View, area: Rect, replies: bool, head: Vec<Line<'static>>) {
     if area.height == 0 || area.width < 3 {
         return;
     }
@@ -3725,6 +3829,12 @@ fn draw_view(f: &mut Frame, v: &mut View, area: Rect, replies: bool) {
             break;
         }
     }
+    // a fresh tab opens on the welcome box; it scrolls away with the first exchange
+    if lines.len() < need && !v.items.iter().any(|i| matches!(i, Item::User(_) | Item::Reply(_))) {
+        let mut h = head;
+        h.append(&mut lines);
+        lines = h;
+    }
     let total = lines.len();
     v.scroll = v.scroll.min(total.saturating_sub(h));
     let end = total - v.scroll;
@@ -3752,11 +3862,17 @@ fn item_lines(it: &Item, w: usize, need: usize) -> Vec<Line<'static>> {
         Item::User(s) => {
             let rows = wrap(s, w.saturating_sub(2));
             let shown = if rows.len() > USER_ROWS + 2 { USER_ROWS } else { rows.len() };
-            let bar = || Span::styled("▌ ", Style::new().fg(theme::dim()));
+            // a band behind your words, as wide as the longest row, like Claude Code's
+            let band = Style::new().bg(theme::band());
+            let wide = rows[..shown].iter().map(|l| tw(l)).max().unwrap_or(0) + 3;
+            let row = |k: usize, l: &str, st: Style| {
+                let lead = if k == 0 { Span::styled("› ", band.fg(theme::dim())) } else { Span::styled("  ", band) };
+                Line::from(vec![lead, Span::styled(format!("{l}{}", " ".repeat(wide.saturating_sub(tw(l) + 2))), band.patch(st))])
+            };
             let mut v = vec![Line::raw("")];
-            v.extend(rows[..shown].iter().map(|l| Line::from(vec![bar(), Span::styled(l.clone(), Style::new().add_modifier(Modifier::BOLD))])));
+            v.extend(rows[..shown].iter().enumerate().map(|(k, l)| row(k, l, Style::new().fg(theme::ink()))));
             if shown < rows.len() {
-                v.push(Line::from(vec![bar(), Span::styled(format!("… {} more lines", rows.len() - shown), Style::new().fg(theme::dim()))]));
+                v.push(row(1, &format!("… {} more lines", rows.len() - shown), Style::new().fg(theme::dim())));
             }
             v.push(Line::raw(""));
             v
@@ -3784,22 +3900,46 @@ fn item_lines(it: &Item, w: usize, need: usize) -> Vec<Line<'static>> {
         Item::Note(s) => styled(s, Style::new().fg(theme::ink2()), 0),
         Item::Cmd(s) => styled(&format!("› {s}"), Style::new().fg(theme::dim()), 0),
         Item::Err(s) => styled(s, theme::bold(theme::orange()), 0),
+        // `● edit main.py (+1 line)` then `  ⎿  done`: a dot that says running, done or failed
         Item::Tool { title, args, result, open } => {
             let n = result.lines().count();
-            let size = if *open || n < 2 { String::new() } else { format!(" · {n} lines") };
-            let mut v = styled(&format!("{} {title}{size}", if *open { "▾" } else { "▸" }), Style::new().fg(theme::dim()), 0);
+            let (head, hint) = title.split_once(HINT).map_or((title.as_str(), None), |(h, x)| (h, Some(x)));
+            let dot = if result.is_empty() {
+                let on = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() / 500 % 2 == 0).unwrap_or(true);
+                Span::styled("● ", theme::fg(if on { theme::ink2() } else { theme::line() }))
+            } else if failed(result) {
+                Span::styled("● ", theme::fg(theme::removed()))
+            } else {
+                Span::styled("● ", theme::fg(theme::added()))
+            };
+            let mut first = vec![dot];
+            first.extend(tool_head(head));
+            let mut v = vec![clip_line(Line::from(first), w)];
+            if let Some(h) = hint {
+                let size = if *open || n < 2 { String::new() } else { format!(" · {n} lines") };
+                v.extend(styled(&format!("{h}{size}"), Style::new().fg(theme::dim()), 5).into_iter().enumerate().map(|(k, mut l)| {
+                    if k == 0 { l.spans[0].content = format!("  ⎿  {}", l.spans[0].content.trim_start()).into() }
+                    l
+                }));
+            }
             if *open {
                 let a: Value = serde_json::from_str(args).unwrap_or_default();
+                let at = a["_line"].as_u64().map(|x| x as usize);
                 if let (Some(old), Some(new)) = (a["old"].as_str(), a["new"].as_str()) {
-                    v.extend(diff_lines(old, new, w));
+                    v.extend(diff_lines(old, new, w, at));
                 } else if let (Some(_), Some(c)) = (a["path"].as_str(), a["content"].as_str()) {
-                    v.extend(diff_lines("", c, w));
+                    v.extend(diff_lines("", c, w, Some(1)));
                 } else {
-                    v.extend(styled(args, Style::new().fg(theme::dim()), 2));
+                    v.extend(styled(args, Style::new().fg(theme::dim()), 5));
                     let body: Vec<&str> = result.lines().take(40).collect();
-                    v.extend(styled(&body.join("\n"), Style::new(), 2));
+                    v.extend(styled(&body.join("\n"), Style::new(), 5));
                 }
             }
+            v
+        }
+        Item::Foot(s) => {
+            let mut v = vec![Line::raw("")];
+            v.extend(styled(s, Style::new().fg(theme::dim()), 0));
             v
         }
         Item::Side { title, body, open } => {
@@ -4078,26 +4218,161 @@ fn result_hint(tool: &str, result: &str) -> String {
     }
 }
 
-fn diff_lines(old: &str, new: &str, w: usize) -> Vec<Line<'static>> {
+fn diff_lines(old: &str, new: &str, w: usize, at: Option<usize>) -> Vec<Line<'static>> {
     let (o, n): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
     let pre = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
     let suf = o[pre..].iter().rev().zip(n[pre..].iter().rev()).take_while(|(a, b)| a == b).count();
-    let row = |mark: &str, l: &str, st: Style| {
-        let text: String = format!("  {mark} {l}").chars().take(w.max(4)).collect();
-        Line::from(Span::styled(text, st))
+    // `at` is the file line the edit starts on; numbers count from there (new file's numbering)
+    let num = |k: usize| at.map(|a| format!("{:>4} ", a + k)).unwrap_or_else(|| "     ".into());
+    let row = |no: String, mark: &str, l: &str, st: Style, bg: Option<Color>| {
+        let body: String = format!("{mark} {l}").chars().take(w.saturating_sub(10).max(4)).collect();
+        let pad = " ".repeat(w.saturating_sub(10 + tw(&body)));
+        let tint = bg.map_or(Style::new(), |c| Style::new().bg(c));
+        Line::from(vec![Span::raw("     "), Span::styled(no, tint.fg(theme::dim())), Span::styled(body, tint.patch(st)), Span::styled(pad, tint)])
     };
-    let (dim, red, green) = (Style::new().fg(theme::dim()), Style::new().fg(theme::removed()), Style::new().fg(theme::added()));
+    let (dim, red, green) = (Style::new().fg(theme::ink2()), Style::new().fg(theme::removed()), Style::new().fg(theme::added()));
     let mut v: Vec<Line<'static>> = vec![];
-    v.extend(o[pre.saturating_sub(2)..pre].iter().map(|l| row(" ", l, dim)));
-    v.extend(o[pre..o.len() - suf].iter().map(|l| row("-", l, red)));
-    v.extend(n[pre..n.len() - suf].iter().map(|l| row("+", l, green)));
-    v.extend(o[o.len() - suf..].iter().take(2).map(|l| row(" ", l, dim)));
+    let ctx0 = pre.saturating_sub(2);
+    v.extend(o[ctx0..pre].iter().enumerate().map(|(i, l)| row(num(ctx0 + i), " ", l, dim, None)));
+    v.extend(o[pre..o.len() - suf].iter().enumerate().map(|(i, l)| row(num(pre + i), "-", l, red, Some(theme::removed_bg()))));
+    v.extend(n[pre..n.len() - suf].iter().enumerate().map(|(i, l)| row(num(pre + i), "+", l, green, Some(theme::added_bg()))));
+    let after = n.len() - suf;
+    v.extend(o[o.len() - suf..].iter().take(2).enumerate().map(|(i, l)| row(num(after + i), " ", l, dim, None)));
     if v.len() > DIFF_ROWS {
         let more = v.len() - DIFF_ROWS;
         v.truncate(DIFF_ROWS);
-        v.push(row(" ", &format!("… {more} more lines"), dim));
+        v.push(row("     ".into(), " ", &format!("… {more} more lines"), Style::new().fg(theme::dim()), None));
     }
     v
+}
+
+/// Joins a tool row's title and its result hint; the row draws them on two lines.
+const HINT: &str = "\u{1f}";
+
+/// A turn in progress: when it started, what it's doing, how much text it has streamed.
+struct Clock {
+    start: Instant,
+    chars: usize,
+    verb: &'static str,
+}
+
+/// The spinner's word for what a tool call is doing.
+fn tool_verb(tool: &str) -> &'static str {
+    match tool {
+        "read_file" | "list_files" | "grep" | "glob" | "find_references" | "goto_definition" | "hover" | "past_sessions" => "Reading",
+        "edit_file" | "write_file" | "rename_symbol" => "Editing",
+        "bash" | "task_output" => "Running",
+        "web_search" | "web_fetch" | "browse" | "fetch" | "click" | "type" | "select" | "scroll" | "snapshot" | "screenshot" => "Browsing",
+        "spawn" | "ask" | "send_message" | "tell_team" | "ask_model" => "Delegating",
+        "todo" => "Planning",
+        "remember" | "forget" => "Remembering",
+        _ => "Working",
+    }
+}
+
+/// 12s, 2m 5s, 1h 3m.
+fn dur(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m {}s", secs / 60, secs % 60),
+        _ => format!("{}h {}m", secs / 3600, secs / 60 % 60),
+    }
+}
+
+/// 950, 1.2k, 34k.
+fn short_num(n: usize) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1000..=9999 => format!("{:.1}k", n as f64 / 1000.0),
+        _ => format!("{}k", n / 1000),
+    }
+}
+
+/// Whether a tool's result reads as a failure: an error, a refusal, a non-zero exit.
+fn failed(result: &str) -> bool {
+    let f = result.trim_start().lines().next().unwrap_or("").to_lowercase();
+    f.starts_with("error") || f.starts_with("refused") || f.starts_with("denied") || f.starts_with("blocked")
+        || (f.starts_with("exit ") && !f.starts_with("exit 0"))
+}
+
+/// A tool title as spans: the leading symbol goes, the verb is bold, the rest plain.
+fn tool_head(title: &str) -> Vec<Span<'static>> {
+    let t = title.trim_start();
+    // routing prefix "[model] " stays dim in front
+    let (route, t) = match t.strip_prefix('[').and_then(|r| r.split_once("] ")) {
+        Some((m, rest)) => (Some(format!("[{m}] ")), rest),
+        None => (None, t),
+    };
+    let mut out = vec![];
+    if let Some(r) = route { out.push(Span::styled(r, theme::fg(theme::dim()))) }
+    let (sym, rest) = t.split_once(' ').unwrap_or(("", t));
+    let symbolic = !sym.is_empty() && !sym.chars().any(|c| c.is_alphanumeric());
+    let rest = if symbolic { rest } else { t };
+    // a shell command reads as `run <cmd>`
+    let (verb, tail) = if sym == "❯" { ("run", rest) } else { rest.split_once(' ').unwrap_or((rest, "")) };
+    out.push(Span::styled(verb.to_string(), theme::bold(theme::ink())));
+    if !tail.is_empty() {
+        out.push(Span::styled(format!(" {tail}"), theme::fg(theme::ink2())));
+    }
+    out
+}
+
+/// One row cut to `w` columns.
+fn clip_line(l: Line<'static>, w: usize) -> Line<'static> {
+    let mut left = w;
+    let mut spans = vec![];
+    for s in l.spans {
+        if left == 0 { break }
+        let n = tw(&s.content);
+        if n <= left {
+            left -= n;
+            spans.push(s);
+        } else {
+            let mut cut = String::new();
+            let mut used = 0;
+            for c in s.content.chars() {
+                let cw = c.width().unwrap_or(0);
+                if used + cw + 1 > left { break }
+                used += cw;
+                cut.push(c);
+            }
+            cut.push('…');
+            spans.push(Span::styled(cut, s.style));
+            left = 0;
+        }
+    }
+    Line::from(spans)
+}
+
+/// "Added 2 lines", "Removed 1 line", "Changed 3 lines" for an edit that went through.
+fn edit_summary(args: &str) -> String {
+    let a: Value = serde_json::from_str(args).unwrap_or_default();
+    let (o, n) = edit_counts(a["old"].as_str().unwrap_or(""), a["new"].as_str().unwrap_or(""));
+    let lines = |k: usize| format!("{k} line{}", if k == 1 { "" } else { "s" });
+    match (o, n) {
+        (0, 0) => "done".into(),
+        (0, n) => format!("Added {}", lines(n)),
+        (o, 0) => format!("Removed {}", lines(o)),
+        (o, n) if o == n => format!("Changed {}", lines(o)),
+        (o, n) => format!("Removed {}, added {}", lines(o), lines(n)),
+    }
+}
+
+/// Where an edit landed, for the diff's line numbers: the result's "line N", else found in the file.
+fn edit_line(args: &mut String, result: &str) {
+    let Ok(mut a) = serde_json::from_str::<Value>(args) else { return };
+    let from_result = result.split("line ").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).and_then(|d| d.parse::<u64>().ok());
+    let found = || {
+        let new = a["new"].as_str()?;
+        let text = std::fs::read_to_string(a["path"].as_str()?).ok()?;
+        let i = text.find(new.lines().next().filter(|l| !l.trim().is_empty())?)?;
+        Some(text[..i].matches('\n').count() as u64 + 1)
+    };
+    // the result's number is where the old text started; the diff starts at its first line too
+    if let Some(n) = from_result.or_else(found) {
+        a["_line"] = n.into();
+        *args = a.to_string();
+    }
 }
 
 /// The start of the word before `cur`, for Alt+b (Option+← in macOS Terminal).
@@ -4264,22 +4539,71 @@ pub fn channel_pair() -> (Sender<Ui>, Receiver<Ui>) {
 mod diff_tests {
     use super::diff_lines;
 
-    fn text(old: &str, new: &str) -> Vec<String> {
-        diff_lines(old, new, 80).iter().map(|l| l.to_string()).collect()
+    fn text(old: &str, new: &str, at: Option<usize>) -> Vec<String> {
+        diff_lines(old, new, 80, at).iter().map(|l| l.to_string().trim_end().to_string()).collect()
     }
 
     #[test]
-    fn only_the_changed_middle_is_marked() {
-        assert_eq!(text("a\nb\nc\nd", "a\nb\nX\nd"), ["    a", "    b", "  - c", "  + X", "    d"]);
+    fn only_the_changed_middle_is_marked_and_numbered_from_the_edit() {
+        assert_eq!(text("a\nb\nc\nd", "a\nb\nX\nd", Some(1)),
+                   ["        1   a", "        2   b", "        3 - c", "        3 + X", "        4   d"]);
+        assert_eq!(text("a\nb", "a\nX", Some(40))[1], "       41 - b", "numbers start where the edit landed");
+        assert_eq!(text("a\nb", "a\nX", None)[2], "          + X", "no line known: no numbers");
     }
 
     #[test]
     fn a_new_file_is_all_added_and_long_ones_are_cut() {
         let big: String = (0..100).map(|i| format!("{i}\n")).collect();
-        let v = text("", &big);
-        assert!(v[0].starts_with("  + 0"));
+        let v = text("", &big, Some(1));
+        assert_eq!(v[0], "        1 + 0");
         assert_eq!(v.len(), super::DIFF_ROWS + 1);
         assert!(v.last().unwrap().contains("60 more lines"));
+    }
+}
+
+#[cfg(test)]
+mod alive_tests {
+    use super::*;
+
+    #[test]
+    fn tool_rows_read_like_claude_code() {
+        let t = |s: &str| tool_head(s).iter().map(|x| x.content.to_string()).collect::<String>();
+        assert_eq!(t("✎ edit main.py (+1 line)"), "edit main.py (+1 line)");
+        assert_eq!(t("❯ cargo test"), "run cargo test");
+        assert_eq!(t("[gpt] ▤ read a.rs"), "[gpt] read a.rs");
+        assert!(tool_head("❯ ls")[0].style.add_modifier.contains(ratatui::style::Modifier::BOLD), "the verb is bold");
+        assert!(failed("exit 2\nls: nope") && failed("error: no such file") && !failed("exit 0") && !failed("def add():"));
+        assert_eq!((dur(12), dur(125), dur(3725)), ("12s".into(), "2m 5s".into(), "1h 2m".into()));
+        assert_eq!((short_num(950), short_num(1234), short_num(34567)), ("950".into(), "1.2k".into(), "34k".into()));
+    }
+
+    #[test]
+    fn an_edit_finds_its_line_from_the_result_or_the_file() {
+        let mut a = serde_json::json!({"path": "/nonexistent/x", "old": "a", "new": "b"}).to_string();
+        edit_line(&mut a, "edited x (occurrence 1 of 2, line 17)");
+        assert!(a.contains("\"_line\":17"));
+        let dir = std::env::temp_dir().join(format!("qh-edit-line-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("m.py");
+        std::fs::write(&f, "one\ntwo\nthree\n").unwrap();
+        let mut a = serde_json::json!({"path": f.display().to_string(), "old": "x", "new": "three"}).to_string();
+        edit_line(&mut a, "edited m.py");
+        assert!(a.contains("\"_line\":3"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_edit_says_what_it_changed() {
+        let s = |o: &str, n: &str| edit_summary(&serde_json::json!({"old": o, "new": n}).to_string());
+        assert_eq!(s("a\nb", "a\nX\nb"), "Added 1 line");
+        assert_eq!(s("a\nb\nc", "a"), "Removed 2 lines");
+        assert_eq!(s("a", "b"), "Changed 1 line");
+    }
+
+    #[test]
+    fn a_long_title_is_cut_with_an_ellipsis() {
+        let l = clip_line(Line::from(vec![Span::raw("● "), Span::raw("run a-very-long-command")]), 10);
+        assert_eq!(l.to_string(), "● run a-v…");
     }
 }
 

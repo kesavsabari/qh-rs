@@ -243,6 +243,26 @@ fn commands(cwd: &Path) -> Vec<String> {
     v
 }
 
+/// What the model knows about its harness: without it, it guesses (it took a sandbox refusal for
+/// "no access to home", and "test every tool" meant only the tools it happened to see).
+/// Static text, so it stays in the provider's prompt cache.
+const ABOUT_QH: &str = "
+
+About qh, the harness you run in: the user sees your tool calls, diffs and replies in a terminal app with tabs.
+- Tools: read_file, edit_file, write_file, grep; LSP find_references, goto_definition, hover, rename_symbol when a \
+language server is installed; bash (background=true for servers, then task_output / task_stop); web_search, web_fetch, \
+and browse, whose page tools (click, type, select, scroll, snapshot, screenshot, back) appear once a page is open; \
+remember / forget (memory across sessions); todo; spawn, ask, send_message for other tabs (shown once there is one); \
+ask_model for a second opinion; past_sessions; qh_status. Team tools appear in a team project.
+- bash runs in a sandbox: it writes only in the project, temp and package caches, can't read secrets, and reaches the \
+network through an allowlist the user approves host by host. \"Permission denied\" or a [qh sandbox] note usually means the \
+sandbox, not a missing file: follow the note; unsandboxed=true asks the user.
+- The user picks a mode with Shift+Tab: ask, auto-edit, auto (only risky commands ask) or plan (read-only: explore, \
+then reply with a numbered plan). A denied call means the user said no: don't work around it.
+- Point the user to these when they help: Esc stops you, /rewind or /undo put files and the chat back, /diff shows \
+your changes, /btw asks a side question, /fork tries another way, /review reviews changes, /add-dir opens another folder.
+- Asked about qh itself or to test it: check qh_status and actually call the tools; don't describe them from memory.";
+
 pub fn system(profile: &str, cwd: &Path, lim: &crate::tier::Limits) -> String {
     let mut text = if profile == "general" {
         format!("You are a terse personal assistant on the user's computer. Today is {}.
@@ -256,6 +276,9 @@ Keep replies short. When done, say what changed in one or two lines.
 past_sessions lists, searches and reads this folder's earlier sessions (\"last session\", \"what did we do yesterday\").
 qh_status shows live context left, tokens and cost, teammates and what they're editing, and git state.", cwd.display())
     };
+    if profile != "general" {
+        text += ABOUT_QH;
+    }
     if cfg!(windows) {
         text += &format!("\nThis is Windows; the bash tool runs {}. Use Windows paths.", crate::platform::shell_name());
     }

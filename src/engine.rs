@@ -455,15 +455,16 @@ fn fetch(hub: &Arc<Hub>, m: &Arc<Member>, goal: &str) -> String {
         let parsed: Vec<(String, Value)> = calls.iter().map(|c| {
             (c["function"]["name"].as_str().unwrap_or("").to_string(), parse_args(&c["function"]["arguments"]))
         }).collect();
+        let extra = m.extra_dirs();
         let results = run_batch(&parsed, &m.cancel, |_| true, |(name, args)| {
             if !crate::route::fetch_allowed(name) || !args.is_object() {
                 format!("error: {name} isn't allowed: lookups only ({})", crate::route::FETCH_TOOLS.join(", "))
-            } else if let Some(why) = crate::sandbox::guard(name, args, &cwd, &m.root, &hub.cfg) {
+            } else if let Some(why) = crate::sandbox::guard(name, args, &cwd, &m.root, &extra, &hub.cfg) {
                 format!("error: not here: it {why}")
             } else {
                 let mut call_cwd = cwd.clone();
                 tools::call(name, args, &hub.cfg, &mut call_cwd, &lim,
-                            &crate::sandbox::Ctx { root: m.root.clone(), proxy: None, tab: m.name.clone(), stop: None })
+                            &crate::sandbox::Ctx { root: m.root.clone(), extra_dirs: extra.clone(), proxy: None, tab: m.name.clone(), stop: None })
             }
         });
         for ((name, args), out) in parsed.into_iter().zip(results) {
@@ -539,10 +540,10 @@ Saying what the code does today is 'PROMISE: no'.")}));
         for c in calls {
             let name = c["function"]["name"].as_str().unwrap_or("").to_string();
             let args = parse_args(&c["function"]["arguments"]);
-            let guarded = crate::sandbox::guard(&name, &args, &cwd, &m.root, &hub.cfg);
+            let guarded = crate::sandbox::guard(&name, &args, &cwd, &m.root, &[], &hub.cfg);
             let out = if let Some(why) = guarded {
                 format!("error: not here: it {why}")
-            } else if schemas.iter().any(|s| s["function"]["name"] == name.as_str()) && can_parallel_in(hub, &cwd, &m.root, &name, &args) {
+            } else if schemas.iter().any(|s| s["function"]["name"] == name.as_str()) && can_parallel_in(hub, &cwd, &m.root, &[], &name, &args) {
                 // the asker steers these: only what read_team_file would show them, never a path outside the project
                 tools::call_confined(&name, &args, &cwd, &m.root)
             } else {
@@ -589,7 +590,7 @@ pub(crate) fn side_dispatch(hub: &Arc<Hub>, m: &Arc<Member>, name: &str, args: &
         None => args.clone(),
     };
     let guard_name = if matches!(name, "goto_definition" | "hover") { "read_file" } else { name };
-    if let Some(why) = crate::sandbox::guard(guard_name, &args, cwd, &m.root, &hub.cfg) {
+    if let Some(why) = crate::sandbox::guard(guard_name, &args, cwd, &m.root, &[], &hub.cfg) {
         return format!("error: not allowed in side chat: it {why}");
     }
     // the user's hooks see side-chat calls too: a policy that blocks a tool must hold here as well
@@ -613,7 +614,7 @@ pub(crate) fn side_dispatch(hub: &Arc<Hub>, m: &Arc<Member>, name: &str, args: &
         }
         "goto_definition" | "hover" | "web_search" | "web_fetch" => {
             let mut cwd = cwd.to_path_buf();
-            let sb = crate::sandbox::Ctx { root: m.root.clone(), proxy: None, tab: m.name.clone(), stop: None };
+            let sb = crate::sandbox::Ctx { root: m.root.clone(), extra_dirs: m.extra_dirs(), proxy: None, tab: m.name.clone(), stop: None };
             tools::call(name, &args, &hub.cfg, &mut cwd, &hub.limits(m), &sb)
         }
         _ => format!("error: {name} isn't available in side chat (read-only tools only)"),
@@ -1009,10 +1010,10 @@ const MAX_PARALLEL: usize = 8;
 /// Explicit allowlist of tools safe to run concurrently in a batch: read-only, non-interactive
 /// (guarded reads stay sequential so confirms don't race; MCP requires trusted + read-only).
 fn can_parallel(hub: &Hub, m: &Member, name: &str, a: &Value) -> bool {
-    can_parallel_in(hub, &m.cwd(), &m.root, name, a)
+    can_parallel_in(hub, &m.cwd(), &m.root, &m.extra_dirs(), name, a)
 }
 
-fn can_parallel_in(hub: &Hub, cwd: &std::path::Path, root: &std::path::Path, name: &str, a: &Value) -> bool {
+fn can_parallel_in(hub: &Hub, cwd: &std::path::Path, root: &std::path::Path, extra: &[std::path::PathBuf], name: &str, a: &Value) -> bool {
     if !a.is_object() {
         return false;
     }
@@ -1025,7 +1026,7 @@ fn can_parallel_in(hub: &Hub, cwd: &std::path::Path, root: &std::path::Path, nam
     ) || (name == "ask_team" && a["deep"].as_bool() != Some(true))
       || (crate::mcp::is_mcp(name) && crate::mcp::trusted(name) && crate::mcp::is_read_only(name)
           && !tools::risky(name, a, &hub.cfg));
-    allowed && crate::sandbox::guard(name, a, cwd, root, &hub.cfg).is_none()
+    allowed && crate::sandbox::guard(name, a, cwd, root, extra, &hub.cfg).is_none()
 }
 
 /// Run a batch of calls preserving order: contiguous parallel-safe runs execute concurrently in
@@ -1327,7 +1328,8 @@ relevant files first, then call ask_model again with the code, error or plan pas
     }
     // a secret, a write outside the project, a protected path, an unsandboxed run: asked in every mode
     let mut approved = None; // the agent never sees the card, so it's told the user approved
-    if let Some(why) = crate::sandbox::guard(name, &args, &cwd, &m.root, &hub.cfg) {
+    let extra = m.extra_dirs();
+    if let Some(why) = crate::sandbox::guard(name, &args, &cwd, &m.root, &extra, &hub.cfg) {
         if !hub.confirm(m, name, &args, Some(&why)) {
             return format!("denied by user: it {why}. Don't try another way around it; ask the user if it's needed.");
         }
@@ -1350,7 +1352,7 @@ relevant files first, then call ask_model again with the code, error or plan pas
         (users.len().saturating_sub(1), users.last().and_then(|x| x["content"].as_str()).unwrap_or("").to_string())
     };
     lock(&m.turn).ckpt.snapshot(name, &args, &cwd, turn, &prompt);
-    let sb = if name == "bash" { hub.sandbox_ctx(m) } else { crate::sandbox::Ctx { root: m.root.clone(), proxy: None, tab: m.name.clone(), stop: None } };
+    let sb = if name == "bash" { hub.sandbox_ctx(m) } else { crate::sandbox::Ctx { root: m.root.clone(), extra_dirs: extra, proxy: None, tab: m.name.clone(), stop: None } };
     // `/allow localhost:3000`: addresses the user let this session's browser open
     let browse: Vec<String> = if crate::browser::TOOLS.contains(&name) {
         lock(&m.set).allow.iter().filter_map(|r| r.strip_prefix("browse:")).map(String::from).collect()

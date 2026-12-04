@@ -55,7 +55,7 @@ use hub::{lock, Event, Hub};
 use std::io::Write;
 use std::path::PathBuf;
 
-const USAGE: &str = "qh [--resume [id|latest]] [--profile coding|general|all] [--model NAME|provider:MODEL] [--think] [--mode ask|auto-edit|auto|plan]
+const USAGE: &str = "qh [--resume [id|latest]] [--profile coding|general|all] [--model NAME|provider:MODEL] [--think] [--mode ask|auto-edit|auto|plan] [--add-dir PATH]
 qh setup                connect a model (local Ollama or a cloud API key)
 qh team create [user…]  share this project on GitHub and invite friends · qh join owner/repo [code]
 qh docs                 open the guide in your browser
@@ -82,10 +82,11 @@ struct Args {
     json: bool,
     max_turns: Option<usize>,
     serve: bool,
+    add_dir: Vec<String>,
 }
 
 fn parse() -> Args {
-    let mut a = Args { resume: None, profile: None, model: None, think: false, print: vec![], yes: false, ctx: None, stats: None, mode: None, json: false, max_turns: None, serve: false };
+    let mut a = Args { resume: None, profile: None, model: None, think: false, print: vec![], yes: false, ctx: None, stats: None, mode: None, json: false, max_turns: None, serve: false, add_dir: vec![] };
     let mut it = std::env::args().skip(1).peekable();
     while let Some(x) = it.next() {
         match x.as_str() {
@@ -112,6 +113,13 @@ fn parse() -> Args {
                 Some(n) => a.max_turns = Some(n),
                 None => {
                     eprintln!("--max-turns needs a number above 0");
+                    std::process::exit(2);
+                }
+            },
+            "--add-dir" => match it.next().filter(|v| !v.is_empty()) {
+                Some(p) => a.add_dir.push(p),
+                None => {
+                    eprintln!("--add-dir needs a folder path");
                     std::process::exit(2);
                 }
             },
@@ -252,6 +260,21 @@ fn main() {
         eprintln!("--json and --max-turns work with -p \"prompt\"");
         std::process::exit(jsonl::BAD_USAGE);
     }
+    let extra_dirs: Vec<PathBuf> = if args.add_dir.is_empty() { vec![] } else {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| config::home());
+        let mut out = vec![];
+        for raw in &args.add_dir {
+            let p = tools::resolve(&cwd, raw);
+            match sandbox::valid_extra_dir(&p) {
+                Ok(d) => if !out.contains(&d) { out.push(d); },
+                Err(e) => {
+                    eprintln!("qh: --add-dir {raw}: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        out
+    };
     if args.print.is_empty() && std::io::IsTerminal::is_terminal(&std::io::stdin())
         && (setup::needed() || setup::no_model(&config::load())) {
         providers::init(&config::load());
@@ -299,6 +322,18 @@ fn main() {
         if let Err(e) = hub.add("main", args.profile.as_deref(), "", "", session, args.think, None) {
             eprintln!("{e}");
             std::process::exit(1);
+        }
+    }
+    if !extra_dirs.is_empty() {
+        for n in hub.names() {
+            if let Some(m) = hub.get(&n) {
+                for d in &extra_dirs {
+                    if let Err(e) = hub.add_dir(&m, d) {
+                        eprintln!("qh: --add-dir {}: {e}", d.display());
+                        std::process::exit(2);
+                    }
+                }
+            }
         }
     }
     if let Some(model) = &args.model {
@@ -490,7 +525,7 @@ fn tool_once(args: &[String]) -> i32 {
             println!("ports {:?}", sandbox_linux::tab_ports(tab));
             continue;
         }
-        if let Some(why) = sandbox::guard(name, a, &cwd, &cwd, &cfg) {
+        if let Some(why) = sandbox::guard(name, a, &cwd, &cwd, &[], &cfg) {
             println!("refused: it {why}");
             code = 3;
             continue;
@@ -505,7 +540,7 @@ fn tool_once(args: &[String]) -> i32 {
             proxy = Some(p);
         }
         let px = proxy.clone().flatten();
-        let sb = sandbox::Ctx { root: cwd.clone(), proxy: px, tab: tab.clone(), stop: None };
+        let sb = sandbox::Ctx { root: cwd.clone(), extra_dirs: vec![], proxy: px, tab: tab.clone(), stop: None };
         println!("{}", tools::call(name, a, &cfg, &mut cwd, &tier::Limits::for_ctx(32768), &sb));
     }
     bg::kill_all();

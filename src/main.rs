@@ -43,6 +43,7 @@ mod skills;
 mod team;
 mod tls;
 mod teamcrypto;
+mod teamroles;
 mod teamsetup;
 mod teamview;
 mod textcall;

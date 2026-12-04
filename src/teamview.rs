@@ -811,7 +811,12 @@ impl TeamView {
         // a header line, a hairline, then the menu on the left and the page on the right
         let [top, inner] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(area);
         let head = format!(" {} ", repo.clone().unwrap_or_else(|| "not in a team".into()));
-        let right = format!("● {online} online · {} teammates ", ppl.len().saturating_sub(1));
+        let mates = ppl.len().saturating_sub(1);
+        let sync = crate::team::sync_problem();
+        let right = match &sync {
+            Some(_) => "⚠ sync problem: retrying (Activity says why) ".to_string(),
+            None => format!("● {online} online · {mates} teammate{} ", if mates == 1 { "" } else { "s" }),
+        };
         let need = crate::team::pending().iter().filter(|i| !i.snoozed).count() + open_holds().len();
         let focus = crate::team::focusing();
         let need_s = match focus {
@@ -823,7 +828,7 @@ impl TeamView {
         f.render_widget(Paragraph::new(Line::from(vec![
             Span::styled(head, theme::bold(theme::ink())), Span::styled("team", theme::fg(theme::dim())),
             Span::styled(need_s, if focus.is_some() { theme::fg(theme::dim()) } else { theme::bold(theme::orange()) }),
-            Span::raw(" ".repeat(gap)), Span::styled(right, theme::fg(theme::ink2())),
+            Span::raw(" ".repeat(gap)), Span::styled(right, if sync.is_some() { theme::bold(theme::orange()) } else { theme::fg(theme::ink2()) }),
         ])).block(Block::new().borders(Borders::BOTTOM).border_style(theme::fg(theme::line()))), top);
 
         if repo.is_none() {

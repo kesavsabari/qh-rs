@@ -382,6 +382,8 @@ struct State {
     pol: crate::teamroles::Roles,     // team roles: the signed policy we follow, our limits, the audit trail
     spend_req: HashMap<String, (u64, f64, f64)>, // tab -> (request id, what it cost, extra you allowed)
     spend_day: HashMap<String, (String, f64)>,   // teammate -> (day, what their work cost today)
+    error_at: Option<Instant>,        // when the current sync problem began
+    error_told: bool,                 // ...and we've said so (and will say when it's over)
 }
 
 /// Bumped whenever team state a client shows may have changed (board read, live line, chat,
@@ -1541,7 +1543,7 @@ pub fn start(cwd: &Path, summary: Summary, hooks: Hooks, background: bool) -> Re
         secret: Some(secret.clone()), my_dms: vec![], my_groups: vec![], my_gmsgs: vec![], groups: HashMap::new(), msgs: vec![],
         msg_ids: Default::default(), chan_unread: HashMap::new(), cleared: HashMap::new(), pinged: vec![],
         dirty: true, running: running.clone(), finished: finished.clone(), watching: None, watch_now: false,
-        pol: crate::teamroles::Roles::load(&repo), spend_req: HashMap::new(), spend_day: HashMap::new(),
+        pol: crate::teamroles::Roles::load(&repo), spend_req: HashMap::new(), spend_day: HashMap::new(), error_at: None, error_told: false,
     });
     with(&repo, load_private);
     with(&repo, |s| FOCUS.store(s.flow.focus, Relaxed));
@@ -1882,8 +1884,35 @@ fn everyone_on_line(repo: &str) -> bool {
 }
 
 fn set_error(repo: &str, e: String) {
-    with(repo, |s| s.error = e);
+    with(repo, |s| {
+        s.error = e;
+        s.error_at.get_or_insert_with(Instant::now);
+    });
     bump();
+}
+
+/// A sync problem lasting this long is said out loud (plain qh has no team footer), once, and
+/// so is its end. Shorter ones are retried quietly.
+const SYNC_TELL_AFTER: Duration = Duration::from_secs(15);
+
+fn sync_news(s: &mut State) -> Option<String> {
+    if s.error.is_empty() {
+        s.error_at = None;
+        if std::mem::take(&mut s.error_told) {
+            return Some("team sync is working again".into());
+        }
+        return None;
+    }
+    if !s.error_told && s.error_at.is_some_and(|t| t.elapsed() >= SYNC_TELL_AFTER) {
+        s.error_told = true;
+        return Some(format!("team sync problem: {} (retrying; your work is safe here, teammates just don't see the latest)", clip_to(&s.error, 160)));
+    }
+    None
+}
+
+/// The current sync problem, if there is one (for the room's header).
+pub fn sync_problem() -> Option<String> {
+    cur(|s| (!s.error.is_empty()).then(|| s.error.clone())).flatten()
 }
 
 const FETCH_FIRST: Duration = Duration::from_secs(6);
@@ -2981,6 +3010,9 @@ fn recover_key(repo: &str, stop: &AtomicBool) {
 }
 
 fn stale_check(repo: &str, hooks: &Hooks) {
+    if let Some(Some(news)) = with(repo, sync_news) {
+        say(repo, hooks, news);
+    }
     let gone: Vec<String> = with(repo, |s| s.peers.values_mut()
         .filter(|p| p.online && now().saturating_sub(p.ts) >= OFFLINE_AFTER)
         .map(|p| { p.online = false; p.login.clone() }).collect()).unwrap_or_default();
@@ -6668,7 +6700,7 @@ pub(crate) mod tests {
             answerer: None, promises: vec![], last_answer: HashMap::new(), unread: 0, dirty: false, flow: Flow::default(), running: Default::default(), finished: Default::default(), watching: None, watch_now: false,
             secret: None, my_dms: vec![], my_groups: vec![], my_gmsgs: vec![], groups: HashMap::new(), msgs: vec![],
             msg_ids: Default::default(), chan_unread: HashMap::new(), cleared: HashMap::new(), pinged: vec![],
-            pol: Default::default(), spend_req: HashMap::new(), spend_day: HashMap::new(),
+            pol: Default::default(), spend_req: HashMap::new(), spend_day: HashMap::new(), error_at: None, error_told: false,
         }
     }
 
@@ -7917,6 +7949,26 @@ pub(crate) mod tests {
         let f = folder_files(root, &sha);
         let p = read_folder(&f, repo, login, None);
         (f, p)
+    }
+
+    #[test]
+    fn a_lasting_sync_problem_is_said_once_and_so_is_its_end() {
+        let mut s = state("bob");
+        s.error = "fetch timed out".into();
+        s.error_at = Some(Instant::now());
+        assert_eq!(sync_news(&mut s), None, "short ones are retried quietly");
+        s.error_at = Some(instant_ago(SYNC_TELL_AFTER));
+        assert!(sync_news(&mut s).unwrap().contains("fetch timed out"));
+        assert_eq!(sync_news(&mut s), None, "once");
+        s.error.clear();
+        assert_eq!(sync_news(&mut s).as_deref(), Some("team sync is working again"));
+        assert_eq!(sync_news(&mut s), None);
+        // a blip that never got said doesn't get an "again" either
+        s.error = "x".into();
+        s.error_at = Some(Instant::now());
+        sync_news(&mut s);
+        s.error.clear();
+        assert_eq!(sync_news(&mut s), None);
     }
 
     #[test]

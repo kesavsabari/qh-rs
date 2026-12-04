@@ -3561,9 +3561,30 @@ pub fn taken() -> Vec<Incoming> {
     cur(|s| s.flow.taken.iter().rev().cloned().collect()).unwrap_or_default()
 }
 
-/// Drop a handover from Taken over (it's finished).
+/// Drop a handover from Taken over (it's finished), and tell whoever handed it over: their
+/// "You asked" row moves to done (b071), or a direct message for a qh older than 0.2.10.
 pub fn taken_done(from: &str, id: u64) {
-    cur(|s| { s.flow.taken.retain(|t| !(t.from == from && t.id == id)); s.dirty = true; });
+    if let Some(repo) = repo() { taken_done_in(&repo, from, id) }
+}
+
+fn taken_done_in(repo: &str, from: &str, id: u64) {
+    let repo = repo.to_string();
+    let dm = with(&repo, |s| {
+        let t = s.flow.taken.iter().find(|t| t.from == from && t.id == id).cloned();
+        s.flow.taken.retain(|t| !(t.from == from && t.id == id));
+        s.dirty = true;
+        let t = t?;
+        let body = t.text.split("\n\n[").next().unwrap_or(&t.text).to_string();
+        if knows_done(s, from) {
+            status_about(s, from, id, Status::Done, "marked done", &body);
+            None
+        } else {
+            Some(format!("{} marked your handover done: {}", s.me, clip_to(&body, 200)))
+        }
+    }).flatten();
+    if let Some(text) = dm {
+        dm_now(&repo, from, &text);
+    }
 }
 
 /// Files a handover touches: its packet's list.
@@ -7949,6 +7970,22 @@ pub(crate) mod tests {
         let f = folder_files(root, &sha);
         let p = read_folder(&f, repo, login, None);
         (f, p)
+    }
+
+    #[test]
+    fn marking_a_handover_done_tells_whoever_handed_it_over() {
+        let repo = format!("req/takendone{}", std::process::id());
+        let mut s = state("bob");
+        s.repo = repo.clone();
+        s.peers.insert("alice".into(), Peer { login: "alice".into(), joined: true, qh: "0.2.11".into(), ..Default::default() });
+        s.flow.taken.push(Incoming { from: "alice".into(), id: 12, text: "finish the refund form\n\n[packet]".into(), ..Default::default() });
+        STATES.lock().unwrap().get_or_insert_with(HashMap::new).insert(repo.clone(), s);
+        taken_done_in(&repo, "alice", 12);
+        let (left, out) = with(&repo, |s| (s.flow.taken.len(), s.outbox.clone())).unwrap();
+        assert_eq!(left, 0);
+        let m = out.last().unwrap();
+        assert_eq!((m["kind"].as_str(), m["re"].as_u64(), m["status"].as_str()), (Some("s"), Some(12), Some("done")));
+        STATES.lock().unwrap().as_mut().unwrap().remove(&repo);
     }
 
     #[test]

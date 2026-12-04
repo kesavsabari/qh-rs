@@ -387,11 +387,16 @@ pub fn audit(repo: &str, login: &str, action: &str, what: &str, d: &Decision) {
     let _ = std::fs::create_dir_all(p.parent().unwrap_or(&p));
     let (word, why) = match d { Decision::Auto => ("allow", String::new()), Decision::Ask => ("ask", String::new()), Decision::Deny(w) => ("deny", w.clone()) };
     let line = format!("{}  {login}  {action}  {}  {word}  {why}\n", stamp(), what.replace('\n', " ").chars().take(80).collect::<String>());
-    let mut body = std::fs::read_to_string(&p).unwrap_or_default();
-    body.push_str(&line);
-    let lines: Vec<&str> = body.lines().collect();
-    let keep = if lines.len() > 5000 { lines[lines.len() - 5000..].join("\n") + "\n" } else { body.clone() };
-    let _ = std::fs::write(&p, keep);
+    // appended; cut back to the last 5,000 lines only once it's grown well past that (~1 MB)
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        use std::io::Write;
+        let _ = f.write_all(line.as_bytes());
+    }
+    if std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0) > 1_000_000 {
+        let body = std::fs::read_to_string(&p).unwrap_or_default();
+        let lines: Vec<&str> = body.lines().collect();
+        let _ = std::fs::write(&p, lines[lines.len().saturating_sub(5000)..].join("\n") + "\n");
+    }
 }
 
 pub fn audit_tail(repo: &str, n: usize) -> Vec<String> {

@@ -115,6 +115,8 @@ pub struct Peer {
     qh: String,                             // the qh version they run (empty before 0.1.4)
     team_notes: String,                     // their copy of the team notes (see team_notes)
     tr_seq: HashMap<String, u64>,           // session -> when its transcript last came over the line (their ms): an older git copy can't undo it
+    policy: Vec<crate::policy::Version>,    // the team roles chain as they know it (checked by us, never trusted as is)
+    policy_drafts: Vec<crate::policy::Version>, // their role changes waiting for a second lead's yes
 }
 
 /// A member's keys as we know them: (member key, signing key, GitHub confirmed them).
@@ -377,6 +379,7 @@ struct State {
     finished: std::sync::Arc<AtomicBool>,
     watching: Option<(String, String, Instant)>, // the teammate's session on screen (login, session), and when it was last drawn
     watch_now: bool,                  // what we hold of it doesn't match theirs: ask again without waiting
+    pol: crate::teamroles::Roles,     // team roles: the signed policy we follow, our limits, the audit trail
 }
 
 /// Bumped whenever team state a client shows may have changed (board read, live line, chat,
@@ -1130,6 +1133,14 @@ fn parse_data(p: &mut Peer, d: &Value) {
     p.link_ms = d["link_ms"].as_u64().unwrap_or(0);
     p.focus = d["focus"].as_u64().unwrap_or(0);
     p.team_notes = d["team_notes"].as_str().unwrap_or("").to_string();
+    // untrusted: capped here, every version checked in teamroles::refresh
+    let versions = |v: &Value, most: usize| -> Vec<crate::policy::Version> {
+        v.as_array().filter(|a| a.len() <= most)
+            .and_then(|a| a.iter().map(|x| serde_json::from_value(x.clone()).ok()).collect::<Option<Vec<_>>>())
+            .unwrap_or_default()
+    };
+    p.policy = versions(&d["policy"], 5000);
+    p.policy_drafts = versions(&d["policy_drafts"], 20);
 }
 
 fn per_repo(dir: &str, repo: &str) -> PathBuf {
@@ -1528,6 +1539,7 @@ pub fn start(cwd: &Path, summary: Summary, hooks: Hooks, background: bool) -> Re
         secret: Some(secret.clone()), my_dms: vec![], my_groups: vec![], my_gmsgs: vec![], groups: HashMap::new(), msgs: vec![],
         msg_ids: Default::default(), chan_unread: HashMap::new(), cleared: HashMap::new(), pinged: vec![],
         dirty: true, running: running.clone(), finished: finished.clone(), watching: None, watch_now: false,
+        pol: crate::teamroles::Roles::load(&repo),
     });
     with(&repo, load_private);
     with(&repo, |s| FOCUS.store(s.flow.focus, Relaxed));
@@ -1671,6 +1683,12 @@ pub fn start(cwd: &Path, summary: Summary, hooks: Hooks, background: bool) -> Re
                     d["outbox"] = Value::from(s.outbox.clone());
                     d["acks"] = json!(s.seen);
                     d["roles"] = json!(s.roles);
+                    if !s.pol.chain.is_empty() {
+                        d["policy"] = json!(s.pol.chain);
+                    }
+                    if !s.pol.drafts.is_empty() {
+                        d["policy_drafts"] = json!(s.pol.drafts);
+                    }
                     d["focus"] = json!(s.flow.focus);
                     d["chat"] = Value::from(s.my_chat.clone());
                     d["dms"] = Value::from(s.my_dms.clone());
@@ -2000,6 +2018,52 @@ fn absorb(repo: &str, root: &Path, list: &[(String, String)], read: &mut HashMap
     if new_chat { save_chat(repo) }
     save_seen(repo);
     settle_key(repo, stop);
+    if !stop.load(Relaxed) {
+        refresh_roles(repo, secret, tok, hooks, stop);
+    }
+}
+
+/// Follow the team roles: check every chain teammates publish (theirs and ours) and keep the best
+/// one that checks. Runs only after a good board read, so "synced" means the board really came in.
+fn refresh_roles(repo: &str, secret: &x25519_dalek::StaticSecret, tok: &str, hooks: &Hooks, stop: &AtomicBool) {
+    let Some((me, chains, signers)) = with(repo, |s| {
+        let chains: Vec<Vec<crate::policy::Version>> = s.peers.values()
+            .filter(|p| p.joined && p.signed && !p.policy.is_empty()).map(|p| p.policy.clone()).collect();
+        // whose repo-admin status may matter: first-policy authors and people moving to a new key
+        let signers: Vec<String> = chains.iter().flat_map(|c| c.iter().filter(|v| v.v == 1 || v.kind == "rekey").map(|v| v.by.clone()))
+            .filter(|l| *l != s.me).collect();
+        (s.me.clone(), chains, signers)
+    }) else { return };
+    if chains.is_empty() && with(repo, |s| s.pol.chain.is_empty()).unwrap_or(true) {
+        with(repo, |s| s.pol.synced = now());
+        return;
+    }
+    for l in signers.iter().collect::<std::collections::BTreeSet<_>>() {
+        is_admin(repo, l, tok); // asked once, then remembered in s.admins
+        if stop.load(Relaxed) { return }
+    }
+    let my_sign = tc::sign_pub(secret);
+    let lines = with(repo, |s| {
+        let pins = s.pins.clone();
+        let admins = s.admins.clone();
+        let ts: HashMap<String, u64> = s.peers.iter().map(|(l, p)| (l.clone(), p.ts)).collect();
+        let key_of = |l: &str| if l == me { Some(my_sign.clone()) } else { pins.get(l).map(|p| p.1.clone()) };
+        let confirmed = |l: &str| pins.get(l).is_some_and(|p| p.2) && admins.get(l).copied().unwrap_or(false);
+        let t = now();
+        let seen = |l: &str| if l == me { Some(0) } else { ts.get(l).map(|x| t.saturating_sub(*x) / 86_400) };
+        let out = s.pol.refresh(repo, &me, chains, &key_of, &seen, &confirmed, t);
+        if s.pol.needs_rekey(&me, &my_sign) {
+            let k = format!("rekey {my_sign}");
+            if !s.warned.contains(&k) {
+                s.warned.push(k);
+                return [out, vec!["team roles: the roles hold an older key for you (a new machine?). /roles rekey moves them to this one".to_string()]].concat();
+            }
+        }
+        out
+    }).unwrap_or_default();
+    for l in lines {
+        say(repo, hooks, l);
+    }
 }
 
 /// Someone removed a member and made a new team key: switch to it, if GitHub says they're a repo
@@ -2648,7 +2712,12 @@ fn take_in(repo: &str, me: &String, key: Option<Key>, mut p: Peer, hooks: &Hooks
                                  from_session: m["from_session"].as_str().unwrap_or("").into(), replied: false,
                                  packet: if m["packet"].is_object() { m["packet"].clone() } else { Value::Null },
                                  expires_at: m["expires_at"].as_u64().unwrap_or(0), ..Default::default() };
-        let role = s.roles.get(login).map(String::as_str).unwrap_or("member");
+        let local = s.roles.get(login).cloned();
+        let gate = |s: &State, action: &str, what: &str| {
+            let d = s.pol.decide(local.as_deref(), login, action, now());
+            crate::teamroles::audit(repo, login, action, what, &d);
+            d
+        };
         if m["kind"] == "s" {
             // where one of our requests is now
             s.seen.insert(login.clone(), id);
@@ -2763,7 +2832,8 @@ the same thing again: it could only repeat itself. If this matters, tell the use
             log_to(repo, &format!("{who} asks your {}: {}", q.session, q.text));
             let now = now();
             s.answered.retain(|t| now.saturating_sub(*t) < 3600);
-            let refuse = if role == "viewer" { Some("they have you as view only".to_string()) }
+            let asked = gate(s, "ask", &clip_to(&q.text, 120));
+            let refuse = if let crate::policy::Decision::Deny(why) = &asked { Some(why.clone()) }
                 else if s.answers == "off" { Some(format!("{me} has turned off questions from teammates' agents (/answers)")) }
                 else if s.answered.len() >= ANSWERS_PER_HOUR { Some(format!("{me}'s agents have answered {ANSWERS_PER_HOUR} questions this hour, the limit")) }
                 else { None };
@@ -2773,7 +2843,8 @@ the same thing again: it could only repeat itself. If this matters, tell the use
                 say_locked(repo, s, hooks, format!("didn't answer {who}'s question: {why}"));
                 continue;
             }
-            if s.answers == "ask" && role != "trusted" {
+            // Ask falls back to your /answers setting, as before roles; Auto skips the queue
+            if s.answers == "ask" && asked != crate::policy::Decision::Auto {
                 inc.text = format!("question: {}", q.text);
                 inc.from_session = q.from_session.clone();
                 inc.question = Some(q);
@@ -2795,10 +2866,23 @@ the same thing again: it could only repeat itself. If this matters, tell the use
         // work for one of our sessions: it waits in Requests until we accept it, whatever their
         // role and whatever mode the session runs in (a "trusted" teammate's questions skip the
         // queue; their work never does)
-        if role == "viewer" {
-            say_locked(repo, s, hooks, format!("dropped {login}'s request to your {}: they're view only", inc.session));
+        let work = gate(s, "work", &format!("{}: {}", inc.session, clip_to(bare(&inc.text), 120)));
+        if let crate::policy::Decision::Deny(why) = &work {
+            say_locked(repo, s, hooks, format!("dropped {login}'s request to your {}: {why}", inc.session));
             s.seen.insert(login.clone(), id);
             s.dirty = true;
+        } else if work == crate::policy::Decision::Auto {
+            // their role allows auto-accept and you opted in on this machine (R1): it starts now
+            log_to(repo, &format!("{} asks your {}: {} (started on its own: /roles local {login} to change)", inc.from, inc.session, inc.text));
+            inc.kind = "handover".into();
+            inc.history = vec![(Status::Delivered, now())];
+            status_out(s, login, id, Status::Delivered, "");
+            s.pending.push(inc.clone());
+            if let Some(acc) = decide_locked(s, login, id, "once") {
+                (hooks.deliver)(&acc.session, &accepted_text(&acc));
+                say_locked(repo, s, hooks, format!("{login}'s request to your {} started on its own (their role and your auto-accept allow it)", acc.session));
+            }
+            (hooks.changed)(TeamEvent::Arrived { from: login.clone(), id });
         } else {
             log_to(repo, &format!("{} asks your {}: {}", inc.from, inc.session, inc.text));
             alert(format!("qh: {} asks: {}", inc.from, clip_to(bare(&inc.text), 80)));
@@ -3357,7 +3441,8 @@ fn log_answer(s: &mut State, q: &Question, text: &str, relied: &[String], promis
 /// May our agent promise `login` something about this question without us? Trusted, and the
 /// question names one of their topics (no topics picked: any).
 fn trusted_for(s: &State, login: &str, question: &str) -> bool {
-    if s.roles.get(login).map(String::as_str) != Some("trusted") { return false }
+    let d = s.pol.decide(s.roles.get(login).map(String::as_str), login, "promise", now());
+    if d != crate::policy::Decision::Auto { return false }
     let topics = s.flow.topics.get(login).map(Vec::as_slice).unwrap_or(&[]);
     let q = question.to_lowercase();
     topics.is_empty() || topics.iter().any(|t| q.contains(&t.to_lowercase()))
@@ -6517,6 +6602,7 @@ pub(crate) mod tests {
             answerer: None, promises: vec![], last_answer: HashMap::new(), unread: 0, dirty: false, flow: Flow::default(), running: Default::default(), finished: Default::default(), watching: None, watch_now: false,
             secret: None, my_dms: vec![], my_groups: vec![], my_gmsgs: vec![], groups: HashMap::new(), msgs: vec![],
             msg_ids: Default::default(), chan_unread: HashMap::new(), cleared: HashMap::new(), pinged: vec![],
+            pol: Default::default(),
         }
     }
 

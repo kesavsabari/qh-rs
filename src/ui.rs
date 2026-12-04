@@ -57,6 +57,10 @@ const HELP: &str = "/new <name> [profile]  new session (Ctrl+N: instant, auto-na
 /memory [open|edit|forget <name>]  what qh remembers about you and this project (memory = false turns it off)
 /tier                  how the context window was sized to your GPU
 /context [64k|auto]    set this model's context limit, to find its sweet spot
+/review [PR|branch]   review your changes, a PR or a branch: findings by severity with file:line
+/init                  write or update AGENTS.md from the repo
+/rewind [N]            go back to before one of your messages: chat, files or both (a picker without N)
+/export [path|copy]    the session as Markdown to a file or the clipboard
 /btw [question]    side chat on a message; it isn't added to the main chat
 /mode [ask|auto-edit|auto|plan] (Shift+Tab)  /role [text]  /think  /tokens  /compact  /clear  /profile [name]
 /docs (guide in your browser)  /update (newest qh)  /undo  /diff  /ask-other [model] [question]  /allow [pattern]  /sandbox  /tasks [stop <id>]  /sessions  /agents [name|list] (custom agents)  /commands (your own /name prompts)  /mcp (servers)
@@ -65,7 +69,7 @@ Ctrl+Y  side chat (again: switch focus) · Ctrl+F  keep side chat in main";
 
 
 /// What the `/` autocomplete offers; custom commands are added from .qh/commands.
-const COMMANDS: [(&str, &str); 51] = [
+const COMMANDS: [(&str, &str); 55] = [
     ("/memory", "what qh remembers: list, open, edit, forget"),
     ("/btw", "side chat on a message; it isn't added to the main chat"),
     ("/model", "pick this tab's model"), ("/provider", "connect providers: sign in, keys"),
@@ -78,7 +82,7 @@ const COMMANDS: [(&str, &str); 51] = [
     ("/tokens", "context use, tokens and cost"), ("/tier", "this tab's context window"), ("/context", "set this model's context limit: /context 64k, /context auto"), ("/profile", "tool set: coding, general, browser, all"),
     ("/role", "give this tab a role"), ("/map", "map of sessions and messages"), ("/layout", "tabs or grid"),
     ("/msg", "message another tab"), ("/sessions", "saved sessions"), ("/allow", "auto-approve rules; /allow localhost:3000 lets the browser open it"), ("/sandbox", "what commands and tools may touch"),
-    ("/tasks", "background tasks; /tasks stop <id>"),
+    ("/tasks", "background tasks; /tasks stop <id>"), ("/review", "review changes, a PR or a branch"), ("/init", "write AGENTS.md"), ("/rewind", "go back to before a message"), ("/export", "session as Markdown"),
     ("/release", "let held messages through"), ("/pause", "hold automatic messaging"), ("/resume", "resume messaging"),
     ("/mcp", "MCP servers"), ("/team", "your team: start or join; in a team, opens the team room (Ctrl+T)"), ("/relay", "relay server for teammates nothing else reaches"), ("/agents", "open a tab with a custom agent"), ("/commands", "your own /commands"), ("/help", "everything"), ("/docs", "open the docs in your browser"), ("/update", "install the newest qh"), ("/project", "switch project (Ctrl+P)"),
     ("/image", "attach an image to your next message (Ctrl+V pastes one)"),
@@ -1831,6 +1835,40 @@ impl App {
         self.hub.send(&a, &expand_mentions(line), "user", 0, None);
     }
 
+    /// Send `prompt` to the active tab but show `shown` as your message (a built-in /command's prompt).
+    fn send_as(&mut self, shown: &str, prompt: &str) {
+        let a = self.active.clone();
+        let Some(m) = self.hub.get(&a) else { return };
+        // the typed command's own echo goes: your message row says it
+        if matches!(self.view(&a).items.back(), Some(Item::Cmd(_))) { self.view(&a).items.pop_back(); }
+        self.view(&a).push(Item::User(shown.to_string()));
+        self.start_clock(&a);
+        if lock(&m.ctl).running {
+            self.note(&a, "queued: sent when the current turn ends");
+        }
+        self.hub.send(&a, prompt, "user", 0, None);
+    }
+
+    /// `/rewind`: your messages, newest first, with how many files changed after each.
+    fn open_rewind_picker(&mut self) {
+        let a = self.active.clone();
+        let Some(m) = self.hub.get(&a) else { return };
+        let msgs = lock(&m.msgs).clone();
+        let turns = lock(&m.turn).ckpt.turns();
+        let users: Vec<String> = msgs.iter().filter(|x| context::role(x) == "user").map(|x| context::content(x).to_string()).collect();
+        let mut all = vec![];
+        for (n, text) in users.iter().enumerate().rev().take(40) {
+            if text.trim().is_empty() { continue }
+            let changed: usize = turns.iter().filter(|(t, _, _)| *t >= n).map(|(_, _, f)| f.len()).sum();
+            let tail = if changed == 0 { String::new() } else { format!(" · {changed} file change{} undone", if changed == 1 { "" } else { "s" }) };
+            all.push((n.to_string(), format!("{}{tail}", clip(&first_line(text), if tail.is_empty() { 70 } else { 46 })), String::new()));
+        }
+        if all.is_empty() {
+            return self.note(&a, "nothing to rewind yet");
+        }
+        self.picker = Some(Picker { title: "rewind to before…", cmd: "/rewind".into(), all, filter: String::new(), sel: 0, cur: String::new() });
+    }
+
     /// `/image <path>`; a secret path asks first, like a read_file of it would.
     fn attach(&mut self, a: &str, cwd: &std::path::Path, arg: &str) {
         if let Some(text) = arg.strip_prefix("--text ") {
@@ -2375,6 +2413,74 @@ impl App {
                         Ok(d) => self.note(&a, format!("added writable folder: {} (/sandbox shows the full policy)", d.display())),
                         Err(e) => self.err(&a, e),
                     }
+                }
+            }
+            "/review" => {
+                let what = review_target(arg);
+                self.send_as(&format!("/review {arg}").trim().to_string(), &format!(
+                    "Review {what}. Read the changed code and enough around it to judge it. Don't edit any files.\n\
+                     Report findings ranked by severity (bug, risk, nit), each with file:line, what is wrong and a concrete fix. \
+                     Check correctness first: logic errors, edge cases, error handling, security (secrets, injection, unsafe input), \
+                     races, and tests that don't cover the change. Skip style points a formatter would fix. \
+                     If nothing is wrong, say so in one line."));
+            }
+            "/init" => {
+                self.send_as("/init", "Read this repository (layout, manifests, build and test scripts, CI config, existing docs) \
+                    and write AGENTS.md at the project root for coding agents: what the project is in two lines, how to build, \
+                    run, test and lint (exact commands), the layout of the main folders, conventions you can see in the code, \
+                    and anything easy to get wrong. Keep it short and factual; no guesses. If AGENTS.md or CLAUDE.md already \
+                    exists, update it in place, keeping what is still true.");
+            }
+            "/rewind" => {
+                if arg.is_empty() {
+                    return self.open_rewind_picker();
+                }
+                if m.status() != "idle" {
+                    return self.err(&a, "stop the turn first (Esc), then /rewind");
+                }
+                let mut words = arg.split_whitespace();
+                let Some(turn) = words.next().and_then(|t| t.parse::<usize>().ok()) else {
+                    return self.err(&a, "/rewind [N] [chat|files]: N is your Nth message, from 0; no N opens a picker");
+                };
+                let only = words.next().unwrap_or("");
+                let files = if only == "chat" { vec![] } else { lock(&m.turn).ckpt.rewind(turn) };
+                let mut prompt = String::new();
+                if only != "files" {
+                    let mut msgs = lock(&m.msgs);
+                    if let Some(i) = msgs.iter().enumerate().filter(|(_, x)| context::role(x) == "user").nth(turn).map(|(i, _)| i) {
+                        prompt = context::content(&msgs[i]).to_string();
+                        msgs.truncate(i);
+                        crate::session::save(&lock(&m.session), &msgs);
+                        m.touched(&msgs);
+                    }
+                    drop(msgs);
+                    self.hub.save();
+                    self.views.remove(&a);
+                    self.load_view(&a);
+                }
+                // your message comes back to the input, to edit and send again
+                if !prompt.is_empty() && self.input.is_empty() {
+                    self.input = prompt.chars().collect();
+                    self.cur = self.input.len();
+                }
+                let what = match (only, files.is_empty()) {
+                    ("chat", _) => "chat rewound".to_string(),
+                    (_, true) => if only == "files" { "no file changes to undo".into() } else { "chat rewound; no file changes to undo".into() },
+                    (_, false) => format!("{}restored {}", if only == "files" { "" } else { "chat rewound; " }, files.join(", ")),
+                };
+                self.note(&a, what);
+            }
+            "/export" => {
+                let md = export_md(&a, &lock(&m.msgs));
+                if arg == "copy" {
+                    let how = copy_text(&md);
+                    return self.note(&a, format!("copied the session as Markdown ({} characters){how}", md.chars().count()));
+                }
+                let stamp = chrono_stamp();
+                let path = if arg.is_empty() { m.cwd().join(format!("qh-{a}-{stamp}.md")) } else { tools::resolve(&m.cwd(), arg) };
+                match std::fs::write(&path, &md) {
+                    Ok(()) => self.note(&a, format!("exported to {}", path.display())),
+                    Err(e) => self.err(&a, format!("couldn't write {}: {e}", path.display())),
                 }
             }
             "/undo" => {
@@ -4298,6 +4404,50 @@ fn look_row(g: &[Look], w: usize) -> Line<'static> {
     clip_line(Line::from(vec![Span::styled("● ", theme::fg(theme::added())), Span::styled(text, theme::fg(theme::ink2()))]), w)
 }
 
+/// What /review reviews: the working changes, a PR (number or URL) or a branch/commit range.
+fn review_target(arg: &str) -> String {
+    let t = arg.trim();
+    if t.is_empty() {
+        "the uncommitted changes in this repository (`git diff HEAD` and untracked files from `git status`)".into()
+    } else if t.trim_start_matches('#').chars().all(|c| c.is_ascii_digit()) || t.contains("/pull/") {
+        format!("GitHub pull request {t} (read it with `gh pr view {t}` and `gh pr diff {t}`)")
+    } else {
+        format!("the changes in `{t}` compared with where it branched (`git diff $(git merge-base HEAD {t})...{t}`, or `git show {t}` for one commit)")
+    }
+}
+
+/// The session as Markdown: your messages, replies, and one line per tool call.
+fn export_md(name: &str, msgs: &[Value]) -> String {
+    let mut out = format!("# qh session: {name}\n\n");
+    for x in msgs {
+        match context::role(x) {
+            "user" => {
+                let t = context::content(x).trim();
+                if !t.is_empty() { out += &format!("## You\n\n{t}\n\n") }
+            }
+            "assistant" => {
+                for c in x["tool_calls"].as_array().into_iter().flatten() {
+                    let f = &c["function"];
+                    let args: Value = f["arguments"].as_str().and_then(|a| serde_json::from_str(a).ok()).unwrap_or_else(|| f["arguments"].clone());
+                    let title = tool_title(f["name"].as_str().unwrap_or(""), &args);
+                    out += &format!("- `{}`\n", title.replace('`', "'"));
+                }
+                let t = context::content(x).trim();
+                if !t.is_empty() { out += &format!("\n{t}\n\n") }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 20261204-1402, local time, for file names.
+fn chrono_stamp() -> String {
+    let out = std::process::Command::new("date").arg("+%Y%m%d-%H%M").output().ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    out.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs().to_string()).unwrap_or_default())
+}
+
 /// Joins a tool row's title and its result hint; the row draws them on two lines.
 const HINT: &str = "\u{1f}";
 
@@ -4652,6 +4802,30 @@ mod alive_tests {
         assert!(look_kind(&t("▤ read a.rs", "")).is_none(), "still running");
         assert!(look_kind(&t("▤ read a.rs", "error: no such file")).is_none(), "failures stay on their own row");
         assert!(look_kind(&t("✎ edit a.rs (+1 line)", "edited")).is_none(), "edits always show");
+    }
+
+    #[test]
+    fn review_knows_prs_branches_and_the_working_tree() {
+        assert!(review_target("").contains("git diff HEAD"));
+        assert!(review_target("42").contains("gh pr diff 42"));
+        assert!(review_target("#42").contains("pull request #42"));
+        assert!(review_target("https://github.com/o/r/pull/7").contains("gh pr view"));
+        assert!(review_target("feature/x").contains("merge-base HEAD feature/x"));
+    }
+
+    #[test]
+    fn export_writes_you_replies_and_one_line_per_tool() {
+        let msgs = vec![
+            serde_json::json!({"role": "system", "content": "secret system prompt"}),
+            serde_json::json!({"role": "user", "content": "fix it"}),
+            serde_json::json!({"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "bash", "arguments": "{\"cmd\":\"cargo test\"}"}}]}),
+            serde_json::json!({"role": "tool", "content": "ok"}),
+            serde_json::json!({"role": "assistant", "content": "Fixed."}),
+        ];
+        let md = export_md("main", &msgs);
+        assert!(md.starts_with("# qh session: main"));
+        assert!(md.contains("## You\n\nfix it") && md.contains("- `❯ cargo test`") && md.contains("Fixed."));
+        assert!(!md.contains("secret system prompt"), "the system prompt stays out");
     }
 
     #[test]

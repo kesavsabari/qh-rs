@@ -372,6 +372,8 @@ struct App {
     tick_at: Instant,
     /// per session: when its current turn started, what it's doing, how much it has written
     clocks: HashMap<String, Clock>,
+    /// per session: what you sent while it worked, pinned under the turn until that turn ends
+    queued: HashMap<String, Vec<String>>,
     outside: Option<Vec<String>>, // a terminal step with the UI suspended: ["create", friends…] or ["join", repo]
     // the two spaces Ctrl+Space flips between: the last personal project and the last team one
     last_personal: std::path::PathBuf,
@@ -923,7 +925,7 @@ impl App {
     fn blank(hub: Arc<Hub>) -> App {
         App {
             project: std::path::PathBuf::new(),
-            hub, tx: None, views: HashMap::new(), side: None, next_side_id: 0, side_rect: Rect::default(), sel: None, screen: None, clocks: HashMap::new(),
+            hub, tx: None, views: HashMap::new(), side: None, next_side_id: 0, side_rect: Rect::default(), sel: None, screen: None, clocks: HashMap::new(), queued: HashMap::new(),
             active: String::new(), grid: false, recent: vec![],
             log: VecDeque::new(), show_log: false, replies: false, input: vec![], cur: 0, chips: vec![], hist: vec![], hist_i: 0,
             confirms: VecDeque::new(), picker: None, secret: None, map: None,
@@ -1143,7 +1145,10 @@ impl App {
                 self.view(&name).streaming = false;
                 self.note(&name, t)
             }
-            Event::Done { .. } => self.view(&name).streaming = false,
+            Event::Done { .. } => {
+                self.view(&name).streaming = false;
+                self.flush_queued(&name);
+            }
             Event::Confirm { tool, args, reply, cwd, warn, guard } => {
                 let rules = self.hub.get(&name).map(|m| lock(&m.set).allow.clone()).unwrap_or_default();
                 let rule = if tool == "budget" { "budget".to_string() } else if tool == "review_hold" { "handoff".to_string() } else if guard && tool != "network" { String::new() } else { suggest_rule(&tool, &args, &rules) };
@@ -1815,8 +1820,14 @@ impl App {
     fn send(&mut self, line: &str) {
         let a = self.active.clone();
         let Some(m) = self.hub.get(&a) else { return };
-        self.view(&a).push(Item::User(line.to_string()));
-        self.start_clock(&a);
+        // mid-turn, your message waits under the turn's output, not above it
+        let busy = lock(&m.ctl).running;
+        if busy {
+            self.queued.entry(a.clone()).or_default().push(line.to_string());
+        } else {
+            self.view(&a).push(Item::User(line.to_string()));
+            self.start_clock(&a);
+        }
         if !self.chips.is_empty() {
             let imgs = std::mem::take(&mut self.chips);
             let (provider, model) = { let s = lock(&m.set); (s.provider.clone(), s.model.clone()) };
@@ -1829,9 +1840,6 @@ impl App {
                 self.note(&a, format!("+ {what} (sent anyway, but {model} may not read images)"));
             }
         }
-        if lock(&m.ctl).running {
-            self.note(&a, "queued: sent when the current turn ends");
-        }
         self.hub.send(&a, &expand_mentions(line), "user", 0, None);
     }
 
@@ -1841,10 +1849,11 @@ impl App {
         let Some(m) = self.hub.get(&a) else { return };
         // the typed command's own echo goes: your message row says it
         if matches!(self.view(&a).items.back(), Some(Item::Cmd(_))) { self.view(&a).items.pop_back(); }
-        self.view(&a).push(Item::User(shown.to_string()));
-        self.start_clock(&a);
         if lock(&m.ctl).running {
-            self.note(&a, "queued: sent when the current turn ends");
+            self.queued.entry(a.clone()).or_default().push(shown.to_string());
+        } else {
+            self.view(&a).push(Item::User(shown.to_string()));
+            self.start_clock(&a);
         }
         self.hub.send(&a, prompt, "user", 0, None);
     }
@@ -3732,7 +3741,22 @@ then it's `git push -u origin {branch}` and `gh pr create --fill`.");
     fn draw_chat(&mut self, f: &mut Frame, name: &str, area: Rect) {
         let replies = self.replies;
         let spin = self.spinner(name);
+        // stopped without a Done (Esc): nothing will flush the queue but this
+        if spin.is_none() && self.queued.contains_key(name) && self.hub.get(name).is_some_and(|m| !lock(&m.ctl).running) {
+            self.flush_queued(name);
+        }
         let head = self.welcome(name, area.width.saturating_sub(2) as usize);
+        let pinned: Vec<Line<'static>> = self.queued.get(name).into_iter().flatten().map(|q| {
+            let w = area.width.saturating_sub(14) as usize;
+            Line::from(vec![Span::styled("› ", theme::fg(theme::dim())), Span::styled(clip(&first_line(q), w), theme::fg(theme::ink2())),
+                            Span::styled("  queued", theme::fg(theme::dim()))])
+        }).collect();
+        let area = if !pinned.is_empty() && area.height > pinned.len() as u16 + 4 {
+            let n = pinned.len() as u16;
+            let [chat, rows] = Layout::vertical([Constraint::Min(1), Constraint::Length(n)]).areas(area);
+            f.render_widget(Paragraph::new(pinned), Rect { x: rows.x + 1, width: rows.width.saturating_sub(1), ..rows });
+            chat
+        } else { area };
         let v = self.views.entry(name.to_string()).or_default();
         let area = match spin {
             Some(line) if area.height > 4 => {
@@ -3772,6 +3796,15 @@ then it's `git push -u origin {branch}` and `gh pr create --fill`.");
     /// Some tab on screen is working: its spinner needs frames even when nothing arrives.
     fn busy(&self) -> bool {
         self.shown().iter().any(|n| self.hub.get(n).is_some_and(|m| matches!(m.status(), "working" | "waiting-model")))
+    }
+
+    /// The turn ended: what you queued goes into the chat as your message(s), and its clock starts.
+    fn flush_queued(&mut self, name: &str) {
+        let Some(q) = self.queued.remove(name) else { return };
+        for line in q {
+            self.view(name).push(Item::User(line));
+        }
+        self.start_clock(name);
     }
 
     /// Start a turn's clock now: you just sent something, and waiting for the model counts too.

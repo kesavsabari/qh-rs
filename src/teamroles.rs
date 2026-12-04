@@ -36,6 +36,8 @@ pub struct Roles {
     /// teammates whose role a dropped (crossed) change touched: held at member or less until a
     /// later change names them again or we clear it. Deny wins on a fork (R3).
     pub held: BTreeMap<String, String>,
+    /// changes signed by one lead, waiting for a second lead's yes (published with the chain)
+    pub drafts: Vec<Version>,
     told: Vec<String>,
 }
 
@@ -51,7 +53,8 @@ impl Roles {
         let reroots: Vec<String> = serde_json::from_value(v["reroots"].clone()).unwrap_or_default();
         let limits = serde_json::from_str(&std::fs::read_to_string(file("team-limits", repo)).unwrap_or_default()).unwrap_or_default();
         let held = serde_json::from_value(v["held"].clone()).unwrap_or_default();
-        let r = Roles { chain, pin, reroots, off: v["off"].as_bool().unwrap_or(false), limits, held, ..Default::default() };
+        let drafts = serde_json::from_value(v["drafts"].clone()).unwrap_or_default();
+        let r = Roles { chain, pin, reroots, off: v["off"].as_bool().unwrap_or(false), limits, held, drafts, ..Default::default() };
         // the saved chain is checked again (with teammates' pinned keys) at the first board read;
         // until then `decide` runs nothing on its own
         r
@@ -60,7 +63,7 @@ impl Roles {
     pub fn save(&self, repo: &str) {
         let p = file("team-policy", repo);
         let _ = std::fs::create_dir_all(p.parent().unwrap_or(&p));
-        let _ = std::fs::write(&p, json!({"chain": self.chain, "pin": self.pin, "reroots": self.reroots, "off": self.off, "held": self.held}).to_string());
+        let _ = std::fs::write(&p, json!({"chain": self.chain, "pin": self.pin, "reroots": self.reroots, "off": self.off, "held": self.held, "drafts": self.drafts}).to_string());
         let l = file("team-limits", repo);
         let _ = std::fs::create_dir_all(l.parent().unwrap_or(&l));
         let _ = std::fs::write(&l, serde_json::to_string(&self.limits).unwrap_or_default());
@@ -160,6 +163,19 @@ impl Roles {
             self.tell(format!("lost {h}"), format!(
                 "team roles: {}'s change ({}) crossed with another and was dropped; they can make it again{hold}", v.by, v.kind), &mut out);
         }
+        // your yes to auto-accept was for the role they had: if it now allows more, ask again (S1d)
+        if self.policy.v > 0 {
+            for (login, lim) in self.limits.iter_mut().filter(|(_, l)| l.auto_accept) {
+                let (old, new) = (self.policy.role(login), p.role(login));
+                if new.actions.iter().any(|a| !old.actions.contains(a)) || new.write != old.write {
+                    lim.auto_accept = false;
+                    out.push(format!("team roles: {login} can now do more ({}), so their work asks you again. /roles local {login} auto-accept to allow it",
+                        p.describe(&new)));
+                }
+            }
+        }
+        // drafts that landed (or can't any more) go
+        self.drafts.retain(|d| d.v == p.v + 1 && d.prev == p.head);
         if self.policy.v != p.v || self.policy.head != p.head {
             for line in changes(&self.policy, &p) {
                 out.push(format!("team roles: {line}"));
@@ -198,6 +214,37 @@ impl Roles {
             };
         }
         combine(action, today, team)
+    }
+
+    /// Say yes to another lead's draft: add our cosign, and keep it if it now applies.
+    pub fn cosign_draft(&mut self, repo: &str, secret: &x25519_dalek::StaticSecret, me: &str, mut draft: Version,
+                        key_of: &dyn Fn(&str) -> Option<String>, now: u64) -> Result<(), String> {
+        if !self.active() {
+            return Err("this team has no roles yet".into());
+        }
+        if draft.v != self.policy.v + 1 || draft.prev != self.policy.head {
+            return Err("that change was made against an older policy; ask them to make it again".into());
+        }
+        if draft.by == me {
+            return Err("a second lead has to say yes, not you again".into());
+        }
+        policy::cosign(repo, secret, me, &mut draft);
+        let mut chain = self.chain.clone();
+        chain.push(draft);
+        let checked = self.chain.iter().map(|v| policy::hash(repo, v)).collect();
+        let p = policy::walk_known(repo, &chain, None, key_of, &|_| None, &|_| false, &self.reroots, &checked);
+        if let Some(why) = p.frozen {
+            return Err(why);
+        }
+        if p.v != chain.len() as u64 {
+            return Err("that change didn't apply".into());
+        }
+        self.drafts.retain(|d| d.v > p.v);
+        self.chain = chain;
+        self.policy = p;
+        self.synced = now;
+        self.save(repo);
+        Ok(())
     }
 
     /// The chain holds an old key for us (we're on a new machine): our changes won't check until
@@ -247,6 +294,12 @@ impl Roles {
         let checked = self.chain.iter().map(|v| policy::hash(repo, v)).collect();
         let p = policy::walk_known(repo, &chain, None, key_of, &|_| None, &|_| false, &self.reroots, &checked);
         if let Some(why) = p.frozen {
+            if why.contains("needs a second lead") {
+                self.drafts.retain(|d| d.v != chain[chain.len() - 1].v);
+                self.drafts.push(chain[chain.len() - 1].clone());
+                self.save(repo);
+                return Err(format!("{why}: waiting for another lead to say yes (they'll see it in /roles)"));
+            }
             return Err(why);
         }
         if p.v != chain.len() as u64 {
@@ -298,6 +351,16 @@ fn changes(old: &Policy, new: &Policy) -> Vec<String> {
     for login in old.roles.keys() {
         if !new.roles.contains_key(login) {
             out.push(format!("{login} is now member"));
+        }
+    }
+    for (login, (by, _)) in &new.stopped {
+        if !old.stopped.contains_key(login) {
+            out.push(format!("{by} stopped {login} (a lost or stolen key?): viewer until a lead lifts it"));
+        }
+    }
+    for login in old.stopped.keys() {
+        if !new.stopped.contains_key(login) {
+            out.push(format!("{login} is no longer stopped"));
         }
     }
     for (name, r) in &new.custom {
@@ -453,7 +516,14 @@ mod tests {
         let key_of = |l: &str| m.get(l).cloned();
         let mut base = Roles::default();
         base.propose("o/r", &k, "kesav", "genesis", json!({"leads": ["kesav", "priya"]}), &key_of, 1).unwrap();
-        base.propose("o/r", &k, "kesav", "grant", json!({"login": "dave", "role": "maintainer"}), &key_of, 2).unwrap();
+        // two leads: maintainer (runs commands, can auto-accept) takes both
+        let e = base.propose("o/r", &k, "kesav", "grant", json!({"login": "dave", "role": "maintainer"}), &key_of, 2).unwrap_err();
+        assert!(e.contains("second lead"), "{e}");
+        assert_eq!(base.policy.v, 1);
+        let draft = base.drafts[0].clone();
+        assert!(base.cosign_draft("o/r", &k, "kesav", draft.clone(), &key_of, 2).is_err(), "not yourself twice");
+        base.cosign_draft("o/r", &p, "priya", draft, &key_of, 2).unwrap();
+        assert!(base.drafts.is_empty());
         // kesav revokes dave; at the same time priya makes two other changes: her branch is longer
         let mut ks = base.clone();
         ks.propose("o/r", &k, "kesav", "revoke", json!({"login": "dave"}), &key_of, 3).unwrap();
@@ -543,5 +613,50 @@ mod tests {
         d1.propose("o/r", &d, "dave", "rekey", json!({"login": "dave", "key": "newdave"}), &key_of, 4).unwrap();
         r.propose("o/r", &k, "kesav", "rekey", json!({"login": "eve", "key": "neweve"}), &key_of, 4).unwrap();
         assert_eq!(r.policy.keys.get("eve").map(String::as_str), Some("neweve"));
+    }
+
+    #[test]
+    fn a_stop_makes_them_a_viewer_and_one_stolen_lead_key_cant_stop_the_others() {
+        let (k, d, mut m) = keys();
+        let p = StaticSecret::from([3; 32]);
+        m.insert("priya".to_string(), crate::teamcrypto::sign_pub(&p));
+        let key_of = |l: &str| m.get(l).cloned();
+        let mut r = Roles::default();
+        r.propose("o/r", &k, "kesav", "genesis", json!({"leads": ["kesav", "priya"]}), &key_of, 1).unwrap();
+        r.propose("o/r", &k, "kesav", "grant", json!({"login": "dave", "role": "trusted"}), &key_of, 2).unwrap();
+        // stopping a member: one lead is enough; their signatures stop counting
+        r.propose("o/r", &k, "kesav", "stop", json!({"login": "dave"}), &key_of, 3).unwrap();
+        assert_eq!(r.policy.role("dave").name, "viewer");
+        assert!(matches!(r.decide(Some("trusted"), "dave", "work", 3), Decision::Deny(_)));
+        assert!(r.clone().propose("o/r", &d, "dave", "rekey", json!({"login": "dave", "key": "x"}), &key_of, 4).is_err());
+        // the same lead lifts it only after a day; another lead at once
+        assert!(r.clone().propose("o/r", &k, "kesav", "unstop", json!({"login": "dave"}), &key_of, 100).is_err());
+        let mut later = r.clone();
+        later.propose("o/r", &k, "kesav", "unstop", json!({"login": "dave"}), &key_of, 3 + 86_400).unwrap();
+        r.propose("o/r", &p, "priya", "unstop", json!({"login": "dave"}), &key_of, 5).unwrap();
+        assert_eq!(r.policy.role("dave").name, "trusted");
+        // kesav alone can't stop priya: it waits for another lead, and there is none besides her
+        assert!(r.propose("o/r", &k, "kesav", "stop", json!({"login": "priya"}), &key_of, 6).is_err());
+        assert!(r.policy.is_lead("priya"));
+    }
+
+    #[test]
+    fn widening_a_role_turns_your_auto_accept_back_off() {
+        let (k, _, m) = keys();
+        let key_of = |l: &str| m.get(l).cloned();
+        let mut lead = Roles::default();
+        lead.propose("o/r", &k, "kesav", "genesis", json!({"leads": ["kesav"]}), &key_of, 1).unwrap();
+        let role = json!({"name": "builder", "actions": ["see", "chat", "ask", "work", "auto-accept"], "read": ["**"], "write": ["src/**"]});
+        lead.propose("o/r", &k, "kesav", "define-role", json!({"role": role}), &key_of, 2).unwrap();
+        lead.propose("o/r", &k, "kesav", "grant", json!({"login": "dave", "role": "builder"}), &key_of, 3).unwrap();
+        let mut mine = Roles::default();
+        mine.refresh("o/r", "sam", vec![lead.chain.clone()], &key_of, &|_| Some(0), &|_| true, 4);
+        mine.limits.insert("dave".into(), Limit { auto_accept: true, ..Default::default() });
+        assert_eq!(mine.decide(None, "dave", "work", 4), Decision::Auto);
+        let wider = json!({"name": "builder", "actions": ["see", "chat", "ask", "work", "auto-accept", "run"], "read": ["**"], "write": ["**"]});
+        lead.propose("o/r", &k, "kesav", "define-role", json!({"role": wider}), &key_of, 5).unwrap();
+        let out = mine.refresh("o/r", "sam", vec![lead.chain.clone()], &key_of, &|_| Some(0), &|_| true, 6);
+        assert!(out.iter().any(|l| l.contains("asks you again")), "{out:?}");
+        assert_eq!(mine.decide(None, "dave", "work", 6), Decision::Ask);
     }
 }

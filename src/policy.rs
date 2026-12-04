@@ -81,6 +81,9 @@ pub struct Policy {
     /// signing keys as the chain holds them (login -> key). Old versions are checked with the key
     /// the chain held then, so a teammate on a new machine (a new key) doesn't break history.
     pub keys: BTreeMap<String, String>,
+    /// people a lead stopped (a suspected stolen key): login -> (by, at). They count as viewer and
+    /// their signatures aren't taken until a lead lifts it.
+    pub stopped: BTreeMap<String, (String, u64)>,
 }
 
 /// Return the five built-in roles in ascending order of privilege.
@@ -236,6 +239,26 @@ fn verify_sig(
     }
 }
 
+/// With two or more leads, granting lead, or a role that runs commands with no one's yes,
+/// takes two leads (one stolen key can't hand out the keys to every machine).
+fn needs_second_lead(policy: &Policy, role_name: &str) -> bool {
+    if policy.leads().len() < 2 {
+        return false;
+    }
+    role_name == "lead" || policy.find_role(role_name).is_some_and(|r| {
+        r.actions.iter().any(|a| a == "run") && r.actions.iter().any(|a| a == "auto-accept")
+    })
+}
+
+/// A cosign by an active lead other than those in `not`, with a good signature.
+fn other_lead_cosigned(policy: &Policy, ver: &Version, canon: &[u8], key_of: &dyn Fn(&str) -> Option<String>,
+                       checked: bool, not: &[&str]) -> bool {
+    ver.cosign.iter().any(|cs| {
+        policy.is_lead(&cs.by) && !not.contains(&cs.by.as_str())
+            && (checked || verify_sig(key_for(policy, key_of, &cs.by), &cs.by, &cs.sig, canon, "").is_ok())
+    })
+}
+
 fn is_trusted_or_above(policy: &Policy, login: &str) -> bool {
     let role = policy.role(login);
     builtin_by_name("trusted").map_or(false, |tr| actions_subset(&tr, &role))
@@ -346,6 +369,10 @@ pub fn walk_known(
                 }
             }
         }
+        if policy.stopped.contains_key(&ver.by) {
+            policy.frozen = Some(format!("version {} is by {}, who a lead stopped", ver.v, ver.by));
+            break;
+        }
         // first signature of someone the chain has no key for: remember the key it was checked with
         if let (false, Some(k)) = (policy.keys.contains_key(&ver.by), by_key) {
             if ver.kind != "rekey" {
@@ -365,6 +392,12 @@ pub fn walk_known(
                     policy.frozen = Some(e);
                     break;
                 }
+                if needs_second_lead(&policy, role_name)
+                    && !other_lead_cosigned(&policy, ver, &canon, key_of, checked, &[&ver.by, target])
+                {
+                    policy.frozen = Some(format!("version {}: giving {target} {role_name} needs a second lead's yes", ver.v));
+                    break;
+                }
                 // a lead may record the grantee's key (only leads: a key set by someone else could be
                 // used to forge that person's cosign); a key already held changes only by rekey
                 if let Some(k) = non_empty_str(&ver.body, "key") {
@@ -373,6 +406,35 @@ pub fn walk_known(
                     }
                 }
                 policy.roles.insert(target.to_string(), role_name.to_string());
+            }
+            "stop" | "unstop" => {
+                let Some(target) = non_empty_str(&ver.body, "login") else {
+                    policy.frozen = Some(format!("version {} {} is missing a login", ver.v, ver.kind));
+                    break;
+                };
+                if !policy.is_lead(&ver.by) || target == ver.by {
+                    policy.frozen = Some(format!("{} can't {} {target}", ver.by, ver.kind));
+                    break;
+                }
+                if ver.kind == "stop" {
+                    // stopping a lead takes two leads: one stolen lead key can't stop all the others
+                    if policy.is_lead(target) && !other_lead_cosigned(&policy, ver, &canon, key_of, checked, &[&ver.by, target]) {
+                        policy.frozen = Some(format!("version {}: stopping lead {target} needs a second lead's yes", ver.v));
+                        break;
+                    }
+                    policy.stopped.insert(target.to_string(), (ver.by.clone(), ver.at));
+                } else {
+                    let Some((who, at)) = policy.stopped.get(target).cloned() else {
+                        policy.frozen = Some(format!("version {}: {target} isn't stopped", ver.v));
+                        break;
+                    };
+                    // a different lead, or the same one after a day (a mistake shouldn't be undone in a rush)
+                    if who == ver.by && ver.at < at.saturating_add(86_400) {
+                        policy.frozen = Some(format!("version {}: {} can lift their own stop on {target} after 24 hours, or another lead can", ver.v, ver.by));
+                        break;
+                    }
+                    policy.stopped.remove(target);
+                }
             }
             "rekey" => {
                 let (Some(target), Some(key)) = (non_empty_str(&ver.body, "login"), non_empty_str(&ver.body, "key")) else {
@@ -741,11 +803,16 @@ impl Policy {
     }
 
     pub fn is_lead(&self, login: &str) -> bool {
-        self.roles.get(login).map(|r| r.as_str()) == Some("lead")
+        self.roles.get(login).map(|r| r.as_str()) == Some("lead") && !self.stopped.contains_key(login)
     }
 
     /// Return the effective role for `login`, falling back to `"member"`.
     pub fn role(&self, login: &str) -> Role {
+        if self.stopped.contains_key(login) {
+            if let Some(v) = builtin_by_name("viewer") {
+                return v;
+            }
+        }
         if let Some(name) = self.roles.get(login) {
             if let Some(role) = self.find_role(name) {
                 return role;
@@ -765,7 +832,7 @@ impl Policy {
     pub fn leads(&self) -> Vec<String> {
         self.roles
             .iter()
-            .filter(|(_, role)| role.as_str() == "lead")
+            .filter(|(login, role)| role.as_str() == "lead" && !self.stopped.contains_key(*login))
             .map(|(login, _)| login.clone())
             .collect()
     }

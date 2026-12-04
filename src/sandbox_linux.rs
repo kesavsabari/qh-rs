@@ -475,6 +475,9 @@ impl Ruleset {
             let _ = self.add(dir, access);
             return;
         }
+        // the folder itself stays listable (`ls ~`, `find ~`), or a command can't even see what's in
+        // home; Landlock passes READ_DIR down, so a secret folder's names show but never its contents
+        let _ = self.add(dir, access & FS_READ_DIR);
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let Ok(t) = e.file_type() else { continue };
             if t.is_dir() {

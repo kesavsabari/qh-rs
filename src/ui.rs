@@ -30,8 +30,6 @@ pub enum Ui {
 
 const GRID_MAX: usize = 4;
 const MAX_ITEMS: usize = 400;
-/// Transcript text wraps at this many columns, however wide the terminal.
-const MAX_LINE: u16 = 100;
 const HELP: &str = "/new <name> [profile]  new session (Ctrl+N: instant, auto-named)
 /new --worktree [name]  new tab in its own git worktree (branch qh/<name>)
 /fork [name | @msg]    fork this session into a new tab (from now or an earlier message)
@@ -2330,6 +2328,7 @@ impl App {
                     }
                     *lock(&m.cwd) = p;
                     self.hub.save();
+                    self.hub.adopt_cwd(&m);
                 }
                 let msg = format!("{} works in {}", a, m.cwd().display());
                 self.note(&a, msg);
@@ -3660,8 +3659,8 @@ fn draw_view(f: &mut Frame, v: &mut View, area: Rect, replies: bool) {
     if area.height == 0 || area.width < 3 {
         return;
     }
-    // long lines are hard to read on a wide screen
-    let width = area.width.saturating_sub(2).clamp(1, MAX_LINE) as usize;
+    // use the whole pane, like Claude Code; a cap left a wide screen mostly empty
+    let width = area.width.saturating_sub(2).max(1) as usize;
     let h = area.height as usize;
     let need = h + v.scroll;
     let mut lines: Vec<Line<'static>> = vec![];

@@ -1447,6 +1447,9 @@ relevant files first, then call ask_model again with the code, error or plan pas
     }
     if name == "bash" {
         *lock(&m.cwd) = cwd; // a cd in the command moves this session only
+        if let Some(d) = hub.adopt_cwd(m) {
+            out += &format!("\n[qh] {} is now this session's project: files there can be edited and written without asking.", d.display());
+        }
     }
     out
 }

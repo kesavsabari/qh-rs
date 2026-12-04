@@ -428,6 +428,21 @@ session tests). Messages from other sessions start with [from <name>]. qh saves 
         Ok(dir)
     }
 
+    /// Started with no project (in home): the folder a `cd` lands in becomes one, so the agent can
+    /// work there like Claude Code does instead of asking for every file. Some(folder) when it was taken.
+    pub fn adopt_cwd(&self, m: &Member) -> Option<PathBuf> {
+        if crate::sandbox::project(&m.root).is_some() {
+            return None;
+        }
+        let dir = crate::sandbox::valid_extra_dir(&m.cwd()).ok()?;
+        if m.extra_dirs().iter().any(|d| crate::sandbox::under(&dir, d)) {
+            return None;
+        }
+        let dir = self.add_dir(m, &dir).ok()?;
+        self.emit(&m.name, Event::Notice(format!("project: {} (you started in home, so the folder qh moved into became the project; /add-dir remove <path> undoes it)", dir.display())));
+        Some(dir)
+    }
+
     /// Revoke a previously added writable folder from this tab.
     pub fn remove_dir(&self, m: &Member, path: &Path) -> Result<PathBuf, String> {
         if path.as_os_str().is_empty() {
@@ -2088,6 +2103,33 @@ marker exists: {}; output: {out}", marker.exists());
         assert!(hub.fork("main", "alt", None).is_err());
         assert!(hub.fork("main", "bad", Some(99)).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_cd_from_home_makes_that_folder_the_project_once() {
+        let _env = lock(&ENV);
+        let base = std::env::temp_dir().join(format!("qh-adopt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (site, sub, proj) = (base.join("site"), base.join("site/css"), base.join("proj"));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::env::set_var("QH_STATE_DIR", base.join("state"));
+        let hub = Hub::new(crate::config::load_defaults(), Some("ad2".into()), Box::new(|_, _| {}), false);
+
+        let m = hub.add("main", None, "", "", None, false, Some(crate::config::home())).unwrap();
+        assert!(hub.adopt_cwd(&m).is_none(), "home itself never becomes the project");
+        *lock(&m.cwd) = site.clone();
+        let got = hub.adopt_cwd(&m).expect("the folder it moved into is taken");
+        assert_eq!(m.extra_dirs(), vec![got.clone()]);
+        *lock(&m.cwd) = sub.clone();
+        assert!(hub.adopt_cwd(&m).is_none(), "a folder inside it is already covered");
+
+        // a session started in a real project keeps it
+        let p = hub.add("p", None, "", "", None, false, Some(proj.clone())).unwrap();
+        *lock(&p.cwd) = site.clone();
+        assert!(hub.adopt_cwd(&p).is_none());
+        assert!(p.extra_dirs().is_empty());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

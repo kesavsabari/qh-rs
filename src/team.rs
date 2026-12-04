@@ -7920,6 +7920,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn team_roles_travel_the_board_and_a_first_lead_waits_for_your_yes() {
+        let root = std::env::temp_dir().join(format!("qh-polboard-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+        git(&root, &["init", "-q"]).unwrap();
+        let repo = format!("sec/pol{}", std::process::id());
+        let team = tc::new_team_key();
+        let (alice, bob) = (x25519_dalek::StaticSecret::from([21; 32]), x25519_dalek::StaticSecret::from([22; 32]));
+        // alice (on her machine) sets up roles and makes bob a viewer
+        let ka: HashMap<String, String> = [("alice".to_string(), tc::sign_pub(&alice)), ("bob".to_string(), tc::sign_pub(&bob))].into_iter().collect();
+        let key_of = |l: &str| ka.get(l).cloned();
+        let mut hers = crate::teamroles::Roles::default();
+        hers.propose(&repo, &alice, "alice", "genesis", json!({"leads": ["alice"]}), &key_of, now()).unwrap();
+        hers.propose(&repo, &alice, "alice", "grant", json!({"login": "bob", "role": "viewer"}), &key_of, now()).unwrap();
+        let data = json!({"sessions": [], "policy": hers.chain});
+        let sealed = tc::seal(&team, "data:alice", data.to_string().as_bytes());
+        // bob's machine reads her folder off the board
+        let mut st = state("bob");
+        st.repo = repo.clone();
+        st.key = Some(team);
+        st.secret = Some(bob.clone());
+        st.admins.insert("alice".into(), false); // GitHub doesn't vouch: she has to be accepted
+        STATES.lock().unwrap().get_or_insert_with(HashMap::new).insert(repo.clone(), st);
+        let (f, p) = folder(&root, &repo, "alice", &alice, &[("data", &sealed)], now_ms());
+        assert!(vet(&repo, "", &p, &quiet(), &AtomicBool::new(false)));
+        let said = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let s2 = said.clone();
+        let hooks = Hooks { say: Box::new(move |t| s2.lock().unwrap().push(t)), ..quiet() };
+        let read = |hooks: &Hooks| {
+            take_in(&repo, &"bob".to_string(), Some(team), read_folder(&f, &repo, "alice", Some(&team)), hooks, &mut false);
+            refresh_roles(&repo, &bob, "", hooks, &AtomicBool::new(false));
+        };
+        read(&hooks);
+        assert!(with(&repo, |s| s.peers["alice"].policy.len() == 2).unwrap(), "the chain came over sealed");
+        assert!(!with(&repo, |s| s.pol.active()).unwrap(), "nothing changes until bob says yes");
+        assert_eq!(with(&repo, |s| s.pol.offered.as_ref().map(|o| o.1.clone())).unwrap(), Some("alice".to_string()));
+        let _ = said;
+        roles(&repo, "accept").unwrap();
+        read(&hooks);
+        assert!(with(&repo, |s| s.pol.active() && s.pol.policy.role("bob").name == "viewer" && s.pol.policy.is_lead("alice")).unwrap());
+        // bob publishes the chain he follows; a forged version in it would only freeze him at the last good one
+        assert!(roles(&repo, "bob lead").is_err(), "a viewer can't make himself lead");
+        STATES.lock().unwrap().as_mut().unwrap().remove(&repo);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn folders_written_under_someone_elses_name_are_ignored() {
         let root = std::env::temp_dir().join(format!("qh-vet-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&root);

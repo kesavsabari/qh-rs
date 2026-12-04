@@ -244,22 +244,12 @@ Run the project's build or test command now, fix what fails, then reply."}));
         if parsed.iter().any(|(n, _)| crate::browser::TOOLS.contains(&n.as_str())) {
             lock(&m.turn).browsing = true;
         }
-        let results: Vec<String> = if parsed.len() > 1 && parsed.iter().all(|(n, a)| read_only(hub, n, a)) {
-            std::thread::scope(|s| {
-                let hs: Vec<_> = parsed.iter().map(|(n, a)| s.spawn(|| dispatch(hub, m, n, a))).collect();
-                hs.into_iter().map(|h| h.join().unwrap_or_else(|_| "error: tool panicked".into())).collect()
-            })
-        } else {
-            let mut out = vec![];
-            for (n, a) in &parsed {
-                if m.cancel.load(Relaxed) {
-                    out.push("interrupted by user".to_string());
-                    continue;
-                }
-                out.push(dispatch(hub, m, n, a));
-            }
-            out
-        };
+        let results = run_batch(
+            &parsed,
+            &m.cancel,
+            |(n, a)| can_parallel(hub, m, n, a),
+            |(n, a)| dispatch(hub, m, n, a),
+        );
         for ((name, args), result) in parsed.iter().zip(results) {
             wrote |= WRITERS.contains(&name.as_str()) && !result.starts_with("error") && result != "denied by user";
             hub.emit(&m.name, Event::ToolResult { name: name.clone(), result: result.clone() });
@@ -449,7 +439,8 @@ fn fetch(hub: &Arc<Hub>, m: &Arc<Member>, goal: &str) -> String {
     let (p, mo) = crate::route::model_id(&hub.cfg.fetch_model);
     let who = crate::providers::display(&p, &mo);
     let schemas = crate::route::fetch_schemas(&lock(&m.set).tools);
-    let mut cwd = m.cwd();
+    let cwd = m.cwd();
+    let lim = hub.limits(m);
     let mut msgs = crate::route::fetch_msgs(goal, &cwd);
     let mut raw = vec![];
     for _ in 0..ROUNDS {
@@ -461,18 +452,23 @@ fn fetch(hub: &Arc<Hub>, m: &Arc<Member>, goal: &str) -> String {
         msgs.push(msg.clone());
         let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
         if calls.is_empty() { break }
-        for c in calls {
-            let name = c["function"]["name"].as_str().unwrap_or("").to_string();
-            let args = parse_args(&c["function"]["arguments"]);
-            let out = if !crate::route::fetch_allowed(&name) || !args.is_object() {
+        let parsed: Vec<(String, Value)> = calls.iter().map(|c| {
+            (c["function"]["name"].as_str().unwrap_or("").to_string(), parse_args(&c["function"]["arguments"]))
+        }).collect();
+        let results = run_batch(&parsed, &m.cancel, |_| true, |(name, args)| {
+            if !crate::route::fetch_allowed(name) || !args.is_object() {
                 format!("error: {name} isn't allowed: lookups only ({})", crate::route::FETCH_TOOLS.join(", "))
-            } else if let Some(why) = crate::sandbox::guard(&name, &args, &cwd, &m.root, &hub.cfg) {
+            } else if let Some(why) = crate::sandbox::guard(name, args, &cwd, &m.root, &hub.cfg) {
                 format!("error: not here: it {why}")
             } else {
-                tools::call(&name, &args, &hub.cfg, &mut cwd, &hub.limits(m), &crate::sandbox::Ctx { root: m.root.clone(), proxy: None, tab: m.name.clone(), stop: None })
-            };
+                let mut call_cwd = cwd.clone();
+                tools::call(name, args, &hub.cfg, &mut call_cwd, &lim,
+                            &crate::sandbox::Ctx { root: m.root.clone(), proxy: None, tab: m.name.clone(), stop: None })
+            }
+        });
+        for ((name, args), out) in parsed.into_iter().zip(results) {
             // no notices here: the UI pins this result to the fetch line, and a note in between would unpin it
-            if !out.starts_with("error") {
+            if !out.starts_with("error") && out != "interrupted by user" {
                 raw.push(format!("### {name} {args}\n{out}"));
             }
             msgs.push(json!({"role": "tool", "tool_name": name, "content": out}));
@@ -546,7 +542,7 @@ Saying what the code does today is 'PROMISE: no'.")}));
             let guarded = crate::sandbox::guard(&name, &args, &cwd, &m.root, &hub.cfg);
             let out = if let Some(why) = guarded {
                 format!("error: not here: it {why}")
-            } else if schemas.iter().any(|s| s["function"]["name"] == name.as_str()) && read_only(hub, &name, &args) {
+            } else if schemas.iter().any(|s| s["function"]["name"] == name.as_str()) && can_parallel_in(hub, &cwd, &m.root, &name, &args) {
                 // the asker steers these: only what read_team_file would show them, never a path outside the project
                 tools::call_confined(&name, &args, &cwd, &m.root)
             } else {
@@ -705,7 +701,7 @@ pub fn side_turn(
         if calls.is_empty() {
             break;
         }
-        for c in calls {
+        let parsed: Vec<(String, Value)> = calls.iter().map(|c| {
             let name = c["function"]["name"].as_str().unwrap_or("").to_string();
             let mut args = parse_args(&c["function"]["arguments"]);
             if let Some(s) = schemas.iter().find(|t| t["function"]["name"] == name.as_str()) {
@@ -713,11 +709,10 @@ pub fn side_turn(
                     args = coerce(&args, &s["function"]["parameters"]);
                 }
             }
-            let result = if cancel.load(Relaxed) {
-                "interrupted by user".to_string()
-            } else {
-                side_dispatch(hub, m, &name, &args, &cwd)
-            };
+            (name, args)
+        }).collect();
+        let results = run_batch(&parsed, cancel, |_| true, |(name, args)| side_dispatch(hub, m, name, args, &cwd));
+        for ((name, args), result) in parsed.into_iter().zip(results) {
             let title = crate::ui::tool_title(&name, &args);
             on(SideEv::Tool { title, args: args.to_string(), result: result.clone() });
             msgs.push(json!({"role": "tool", "tool_name": name, "content": result}));
@@ -1009,9 +1004,82 @@ fn next_fallback<'a>(list: &'a [String], provider: &str, model: &str) -> Option<
     list[from..].iter().find(|f| !same(f)).map(String::as_str)
 }
 
-fn read_only(hub: &Hub, name: &str, a: &Value) -> bool {
-    a.is_object() && !HUB_TOOLS.contains(&name) && !matches!(name, "remember" | "bash")
-        && tools::builtin_schema(name).is_some() && !tools::risky(name, a, &hub.cfg)
+const MAX_PARALLEL: usize = 8;
+
+/// Explicit allowlist of tools safe to run concurrently in a batch: read-only, non-interactive
+/// (guarded reads stay sequential so confirms don't race; MCP requires trusted + read-only).
+fn can_parallel(hub: &Hub, m: &Member, name: &str, a: &Value) -> bool {
+    can_parallel_in(hub, &m.cwd(), &m.root, name, a)
+}
+
+fn can_parallel_in(hub: &Hub, cwd: &std::path::Path, root: &std::path::Path, name: &str, a: &Value) -> bool {
+    if !a.is_object() {
+        return false;
+    }
+    let allowed = matches!(
+        name,
+        "read_file" | "grep" | "find_references" | "goto_definition" | "hover"
+            | "past_sessions" | "qh_status" | "recall" | "skill"
+            | "web_fetch" | "web_search" | "fetch" | "ask_model"
+            | "list_sessions" | "read_session" | "read_team_file" | "list_team_files"
+    ) || (name == "ask_team" && a["deep"].as_bool() != Some(true))
+      || (crate::mcp::is_mcp(name) && crate::mcp::trusted(name) && crate::mcp::is_read_only(name)
+          && !tools::risky(name, a, &hub.cfg));
+    allowed && crate::sandbox::guard(name, a, cwd, root, &hub.cfg).is_none()
+}
+
+/// Run a batch of calls preserving order: contiguous parallel-safe runs execute concurrently in
+/// chunks of at most `MAX_PARALLEL`, while non-parallel calls run sequentially between them.
+fn run_batch<T: Sync>(
+    items: &[T],
+    cancel: &std::sync::atomic::AtomicBool,
+    mut is_par: impl FnMut(&T) -> bool,
+    run: impl Fn(&T) -> String + Sync,
+) -> Vec<String> {
+    let run = &run;
+    let mut out = Vec::with_capacity(items.len());
+    let mut i = 0;
+    while i < items.len() {
+        if !is_par(&items[i]) {
+            if cancel.load(Relaxed) {
+                out.push("interrupted by user".to_string());
+            } else {
+                out.push(run(&items[i]));
+            }
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < items.len() && is_par(&items[i]) {
+            i += 1;
+        }
+        for chunk in items[start..i].chunks(MAX_PARALLEL) {
+            if cancel.load(Relaxed) {
+                out.extend(std::iter::repeat_with(|| "interrupted by user".to_string()).take(chunk.len()));
+                continue;
+            }
+            if chunk.len() == 1 {
+                out.push(run(&chunk[0]));
+                continue;
+            }
+            let res: Vec<String> = std::thread::scope(|s| {
+                let mut hs = Vec::with_capacity(chunk.len());
+                for item in chunk {
+                    hs.push(s.spawn(move || {
+                        if cancel.load(Relaxed) {
+                            "interrupted by user".to_string()
+                        } else {
+                            run(item)
+                        }
+                    }));
+                }
+                hs.into_iter().map(|h| h.join().unwrap_or_else(|_| "error: tool panicked".into())).collect()
+            });
+            out.extend(res);
+        }
+    }
+    out
 }
 
 /// The model's own checklist, per session. Resent in full each call so a small model sees
@@ -1704,5 +1772,158 @@ mod side_tests {
         let ok_out = side_dispatch(&hub, &m, "read_file", &json!({"path": "ok.txt"}), &root);
         assert!(ok_out.contains("hello side"), "{ok_out}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::Condvar;
+    use std::time::Duration;
+
+    fn sync_pair(pair: &(Mutex<usize>, Condvar)) -> bool {
+        let mut n = lock(&pair.0);
+        *n += 1;
+        if *n >= 2 {
+            pair.1.notify_all();
+            return true;
+        }
+        let (g, _) = pair.1.wait_timeout_while(n, Duration::from_secs(2), |c| *c < 2).unwrap();
+        *g >= 2
+    }
+
+    #[test]
+    fn can_parallel_allowlist_and_guards() {
+        let _env = lock(&crate::hub::tests::ENV);
+        let root = crate::sandbox::canon(&std::env::temp_dir()).join(format!("qh-par-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::env::set_var("QH_STATE_DIR", root.join("state"));
+        std::fs::write(root.join("ok.txt"), "hi\n").unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+        let mut cfg = crate::config::load_defaults();
+        cfg.sandbox = true;
+        let hub = Hub::new(cfg, Some(format!("par-{}", std::process::id())), Box::new(|_, _| {}), true);
+        let m = hub.add("main", Some("all"), "", "", None, false, Some(root.clone())).unwrap();
+        for (name, args) in [
+            ("read_file", json!({"path": "ok.txt"})),
+            ("grep", json!({"pattern": "hi"})),
+            ("find_references", json!({"name": "hi"})),
+            ("goto_definition", json!({"path": "ok.txt", "line": 1, "col": 1})),
+            ("hover", json!({"path": "ok.txt", "line": 1, "col": 1})),
+            ("past_sessions", json!({})),
+            ("qh_status", json!({})),
+            ("recall", json!({"query": "x"})),
+            ("skill", json!({"name": "x"})),
+            ("web_fetch", json!({"url": "https://example.com"})),
+            ("web_search", json!({"query": "rust"})),
+            ("fetch", json!({"goal": "find config"})),
+            ("ask_model", json!({"question": "q", "context": "c"})),
+            ("list_sessions", json!({})),
+            ("read_session", json!({"name": "main"})),
+            ("read_team_file", json!({"to": "bob", "path": "a.rs"})),
+            ("list_team_files", json!({"to": "bob"})),
+            ("ask_team", json!({"question": "who owns x"})),
+            ("ask_team", json!({"question": "who owns x", "deep": false})),
+        ] {
+            assert!(can_parallel(&hub, &m, name, &args), "expected parallel: {name} {args}");
+        }
+        for (name, args) in [
+            ("forget", json!({"name": "x"})),
+            ("todo", json!({"items": []})),
+            ("remember", json!({"fact": "x"})),
+            ("bash", json!({"cmd": "ls"})),
+            ("write_file", json!({"path": "ok.txt", "content": "x"})),
+            ("edit_file", json!({"path": "ok.txt", "old": "hi", "new": "yo"})),
+            ("rename_symbol", json!({"old": "a", "new": "b"})),
+            ("read_file", json!({"path": ".env"})),
+            ("grep", json!({"pattern": "SECRET", "path": ".env"})),
+            ("ask_team", json!({"question": "who owns x", "deep": true})),
+            ("send_message", json!({"to": "b", "text": "hi"})),
+            ("ask", json!({"to": "b", "question": "q"})),
+            ("spawn", json!({"name": "w", "task": "t"})),
+            ("tell_team", json!({"to": "bob", "text": "hi"})),
+            ("promise", json!({"name": "f", "text": "p"})),
+            ("task_output", json!({"id": "1"})),
+            ("task_stop", json!({"id": "1"})),
+            ("browse", json!({"url": "https://example.com"})),
+            ("read_file", json!("not-an-object")),
+        ] {
+            assert!(!can_parallel(&hub, &m, name, &args), "expected sequential: {name} {args}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mixed_batch_runs_contiguous_parallel_runs_in_order() {
+        let items = [("ro1", true), ("ro2", true), ("mut1", false), ("ro3", true), ("ro4", true)];
+        let cancel = AtomicBool::new(false);
+        let pair1 = (Mutex::new(0usize), Condvar::new());
+        let pair2 = (Mutex::new(0usize), Condvar::new());
+        let events: Mutex<Vec<String>> = Mutex::new(vec![]);
+        let results = run_batch(&items, &cancel, |(_, par)| *par, |(name, _)| {
+            lock(&events).push(format!("start:{name}"));
+            match *name {
+                "ro1" | "ro2" => assert!(sync_pair(&pair1), "{name} did not overlap with sibling"),
+                "mut1" => {
+                    let ev = lock(&events).clone();
+                    assert!(ev.contains(&"end:ro1".to_string()) && ev.contains(&"end:ro2".to_string()), "ro1||ro2 must finish before mut1: {ev:?}");
+                    assert!(!ev.contains(&"start:ro3".to_string()) && !ev.contains(&"start:ro4".to_string()), "ro3||ro4 started early: {ev:?}");
+                }
+                "ro3" | "ro4" => {
+                    assert!(lock(&events).contains(&"end:mut1".to_string()), "mut1 must finish before {name}");
+                    assert!(sync_pair(&pair2), "{name} did not overlap with sibling");
+                }
+                _ => unreachable!(),
+            }
+            lock(&events).push(format!("end:{name}"));
+            format!("res:{name}")
+        });
+        assert_eq!(results, vec!["res:ro1", "res:ro2", "res:mut1", "res:ro3", "res:ro4"]);
+    }
+
+    #[test]
+    fn run_batch_caps_threads_and_respects_cancel() {
+        let items: Vec<usize> = (0..18).collect();
+        let cancel = AtomicBool::new(false);
+        let in_flight = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let results = run_batch(&items, &cancel, |_| true, |i| {
+            let cur = in_flight.fetch_add(1, Relaxed) + 1;
+            peak.fetch_max(cur, Relaxed);
+            std::thread::sleep(Duration::from_millis(15));
+            in_flight.fetch_sub(1, Relaxed);
+            format!("r{i}")
+        });
+        assert_eq!(results, (0..18).map(|i| format!("r{i}")).collect::<Vec<_>>());
+        assert!(peak.load(Relaxed) > 1 && peak.load(Relaxed) <= MAX_PARALLEL, "peak={}", peak.load(Relaxed));
+
+        // cancel during chunk 1 prevents chunk 2 from running
+        let chunk_items: Vec<usize> = (0..12).collect();
+        let cancel2 = AtomicBool::new(false);
+        let ran_chunk2 = AtomicUsize::new(0);
+        let res2 = run_batch(&chunk_items, &cancel2, |_| true, |i| {
+            if *i == 0 {
+                cancel2.store(true, Relaxed);
+            }
+            if *i >= MAX_PARALLEL {
+                ran_chunk2.fetch_add(1, Relaxed);
+            }
+            format!("r{i}")
+        });
+        assert_eq!(ran_chunk2.load(Relaxed), 0);
+        assert!(res2[MAX_PARALLEL..].iter().all(|r| r == "interrupted by user"), "{res2:?}");
+
+        // pre-cancelled skips both parallel and sequential items
+        let pre = AtomicBool::new(true);
+        let ran = AtomicUsize::new(0);
+        let res3 = run_batch(&[("a", true), ("b", false), ("c", true)], &pre, |(_, p)| *p, |_| {
+            ran.fetch_add(1, Relaxed);
+            "ran".into()
+        });
+        assert_eq!(ran.load(Relaxed), 0);
+        assert_eq!(res3, vec!["interrupted by user", "interrupted by user", "interrupted by user"]);
     }
 }

@@ -340,17 +340,7 @@ pub fn load() -> Config {
         if let Some(a) = t.get("browser_allow_hosts").and_then(|v| v.as_array()) {
             c.browser_allow_hosts = a.iter().filter_map(|v| v.as_str().map(String::from)).collect();
         }
-        if let Some(m) = t.get("mcp").and_then(|v| v.as_table()) {
-            for (name, v) in m {
-                let Some(h) = v.as_table() else { continue };
-                let Some(cmd) = h.get("cmd").and_then(|v| v.as_str()) else { continue };
-                let strs = |k: &str| h.get(k).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-                let env = h.get("env").and_then(|v| v.as_table()).map(|e| e.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect()).unwrap_or_default();
-                c.mcp.push(crate::mcp::ServerCfg { name: name.replace(crate::mcp::SEP, "_"), cmd: cmd.into(), args: strs("args"), env,
-                    trusted: h.get("trusted").and_then(|v| v.as_bool()).unwrap_or(false) });
-            }
-        }
+        c.mcp = mcp_servers(&t);
         if let Some(a) = t.get("hooks").and_then(|v| v.as_array()) {
             for h in a.iter().filter_map(|v| v.as_table()) {
                 let g = |k: &str| h.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -396,6 +386,29 @@ fn routing(c: &mut Config, t: &toml::Table) {
     let Some(r) = t.get("routing").and_then(|v| v.as_table()) else { return };
     let s = |k: &str| r.get(k).and_then(|v| v.as_str()).map(|v| v.trim().to_string()).unwrap_or_default();
     (c.ask_model, c.fetch_model) = (s("ask_model"), s("fetch_model"));
+}
+
+/// `[mcp.<name>]`: stdio MCP servers.
+fn mcp_servers(t: &toml::Table) -> Vec<crate::mcp::ServerCfg> {
+    let mut out = vec![];
+    let Some(m) = t.get("mcp").and_then(|v| v.as_table()) else { return out };
+    for (name, v) in m {
+        let Some(h) = v.as_table() else { continue };
+        let Some(cmd) = h.get("cmd").and_then(|v| v.as_str()) else { continue };
+        let strs = |k: &str| h.get(k).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+        let env = h.get("env").and_then(|v| v.as_table()).map(|e| e.iter()
+            .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect()).unwrap_or_default();
+        out.push(crate::mcp::ServerCfg {
+            name: name.replace(crate::mcp::SEP, "_"),
+            cmd: cmd.into(),
+            args: strs("args"),
+            env,
+            trusted: h.get("trusted").and_then(|v| v.as_bool()).unwrap_or(false),
+            read_only: h.get("read_only").and_then(|v| v.as_bool()).unwrap_or(false),
+            read_only_tools: strs("read_only_tools"),
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -445,5 +458,33 @@ mod tests {
         let out = super::set_in_table(t, None, "notify", "\"off\"");
         assert!(out.starts_with("model = \"a\"\n\nnotify = \"off\"\n[sandbox]") || out.parse::<toml::Table>().unwrap()["notify"].as_str() == Some("off"));
         assert_eq!(super::set_in_table(t, None, "model", ""), t.replacen("model = \"a\"\n", "", 1));
+    }
+
+    #[test]
+    fn mcp_parses_read_only_settings() {
+        let t: toml::Table = r#"
+[mcp.docs]
+cmd = "docs-mcp"
+args = ["--stdio"]
+trusted = true
+read_only = true
+
+[mcp.linear]
+cmd = "linear-mcp"
+trusted = true
+read_only_tools = ["get_issue", "list_issues"]
+
+[mcp.plain]
+cmd = "plain-mcp"
+"#.parse().unwrap();
+        let srvs = super::mcp_servers(&t);
+        let find = |n: &str| srvs.iter().find(|s| s.name == n).unwrap();
+        let docs = find("docs");
+        assert!(docs.trusted && docs.read_only && docs.read_only_tools.is_empty());
+        assert_eq!(docs.args, vec!["--stdio"]);
+        let lin = find("linear");
+        assert!(lin.trusted && !lin.read_only && lin.read_only_tools == vec!["get_issue", "list_issues"]);
+        let plain = find("plain");
+        assert!(!plain.trusted && !plain.read_only && plain.read_only_tools.is_empty());
     }
 }

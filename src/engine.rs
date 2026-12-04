@@ -566,7 +566,7 @@ pub const SIDE_TOOLS: [&str; 10] = [
 /// Events streamed from a `/btw` side turn back to the UI thread.
 pub enum SideEv {
     Token(String),
-    Tool { title: String, args: String, result: String },
+    Tool { tool: String, title: String, args: String, result: String },
     Waiting,
     Err(String),
     Done(Vec<Value>),
@@ -715,7 +715,7 @@ pub fn side_turn(
         let results = run_batch(&parsed, cancel, |_| true, |(name, args)| side_dispatch(hub, m, name, args, &cwd));
         for ((name, args), result) in parsed.into_iter().zip(results) {
             let title = crate::ui::tool_title(&name, &args);
-            on(SideEv::Tool { title, args: args.to_string(), result: result.clone() });
+            on(SideEv::Tool { tool: name.clone(), title, args: args.to_string(), result: result.clone() });
             msgs.push(json!({"role": "tool", "tool_name": name, "content": result}));
         }
     }

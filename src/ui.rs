@@ -293,8 +293,12 @@ fn next_fork_name(base: &str, existing: &[String]) -> String {
     (2..).map(|i| format!("{base}-fork{i}")).find(|n| !existing.contains(n)).unwrap()
 }
 
-fn first_line(s: &str) -> &str {
-    s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim()
+/// The first non-empty line as plain words: a one-line preview shows no markdown marks.
+fn first_line(s: &str) -> String {
+    let l = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    let l = l.trim_start_matches('#').trim_start();
+    let l = l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")).unwrap_or(l);
+    l.replace("**", "").replace('`', "")
 }
 
 /// Side questions and their final replies only (tool output omitted), capped at 6000 chars.
@@ -833,8 +837,9 @@ pub fn tool_title(tool: &str, a: &Value) -> String {
         }
         "write_file" => format!("✚ write {} ({})", short_path(&s("path")), size(s("content").chars().count())),
         "edit_file" => {
-            let (o, n) = (s("old").lines().count(), s("new").lines().count());
-            format!("✎ edit {} (−{o} +{n} lines)", short_path(&s("path")))
+            let (o, n) = edit_counts(&s("old"), &s("new"));
+            let what = match (o, n) { (0, n) => format!("+{n}"), (o, 0) => format!("−{o}"), (o, n) => format!("−{o} +{n}") };
+            format!("✎ edit {} ({what} line{})", short_path(&s("path")), if o.max(n) == 1 { "" } else { "s" })
         }
         "bash" => format!("❯ {}", one(s("cmd"), 100)),
         "grep" => format!("⌕ grep {} {}", s("pattern"), short_path(&s("path"))),
@@ -1100,7 +1105,7 @@ impl App {
                 let open = matches!(tool.as_str(), "edit_file" | "write_file");
                 v.push(Item::Tool { title, args: a, result: String::new(), open });
             }
-            Event::ToolResult { result, .. } => {
+            Event::ToolResult { name: tool, result } => {
                 // a turn's calls are listed together and their results arrive in the same order,
                 // so the result belongs to the earliest unanswered call in the trailing run of tool lines
                 let v = self.view(&name);
@@ -1108,7 +1113,7 @@ impl App {
                 let start = v.items.len() - run;
                 if let Some(Item::Tool { title, result: r, .. }) = v.items.iter_mut().skip(start)
                     .find(|i| matches!(i, Item::Tool { result, .. } if result.is_empty())) {
-                    title.push_str(&format!("  → {}", clip(result.lines().next().unwrap_or(""), 100)));
+                    title.push_str(&format!("  → {}", result_hint(&tool, &result)));
                     *r = if result.is_empty() { " ".into() } else { clip(&result, 4000) };
                 }
                 self.worktree_hint(&name);
@@ -1157,10 +1162,10 @@ impl App {
                     }
                 }
             }
-            engine::SideEv::Tool { mut title, args, result } => {
+            engine::SideEv::Tool { tool, mut title, args, result } => {
                 s.waiting = false;
                 s.view.streaming = false;
-                let first = clip(result.lines().next().unwrap_or(""), 100);
+                let first = result_hint(&tool, &result);
                 if !first.is_empty() {
                     title.push_str(&format!("  → {first}"));
                 }
@@ -1191,7 +1196,7 @@ impl App {
                     Item::Reply(s) if !s.trim().is_empty() => (s.as_str(), "reply"),
                     _ => return None,
                 };
-                Some((format!("@{i}"), clip(first_line(text), 70), group.to_string()))
+                Some((format!("@{i}"), clip(&first_line(text), 70), group.to_string()))
             }).take(40).collect()
         }).unwrap_or_default();
         if all.is_empty() {
@@ -1241,7 +1246,7 @@ impl App {
                 format!(" · {} file{} changed after", changed.len(), if changed.len() == 1 { "" } else { "s" })
             };
             let max = if suffix.is_empty() { 62 } else { 38 };
-            let label = format!("{who}: {}{suffix}", clip(first_line(text), max));
+            let label = format!("{who}: {}{suffix}", clip(&first_line(text), max));
             all.push((format!("@{i}"), label, "earlier messages".to_string()));
             count += 1;
             if count >= 40 { break; }
@@ -1267,7 +1272,7 @@ impl App {
         self.side = Some(SidePane {
             id,
             tab: a,
-            anchor: clean(first_line(&anchor_text)),
+            anchor: clean(&first_line(&anchor_text)),
             msgs,
             view: View::default(),
             input: vec![],
@@ -3669,6 +3674,10 @@ fn draw_view(f: &mut Frame, v: &mut View, area: Rect, replies: bool) {
             }
         }
         let mut ls = if replies && matches!(it, Item::Tool { .. }) { vec![] } else { item_lines(it, width, need - lines.len()) };
+        // a reply after tool rows or notes gets air above it, so it doesn't read as one more row
+        if matches!(it, Item::Reply(_)) && i > 0 && !matches!(v.items[i - 1], Item::User(_)) && !ls.is_empty() {
+            ls.insert(0, Line::raw(""));
+        }
         if steps > 0 {
             let s = if steps == 1 { "" } else { "s" };
             ls.push(Line::styled(format!("  · {steps} step{s}"), Style::new().fg(theme::dim())));
@@ -3719,13 +3728,20 @@ fn item_lines(it: &Item, w: usize, need: usize) -> Vec<Line<'static>> {
         Item::Reply(s) => {
             // whole blocks from the end until the screen is full: wrapping is the costly part
             let mut rows = vec![];
+            let mut whole = true;
             for b in md_blocks(s).into_iter().rev() {
                 if rows.len() >= need {
+                    whole = false;
                     break;
                 }
-                let mut ls = md_block(&b, w);
+                let mut ls = md_block(&b, w.saturating_sub(2));
                 ls.append(&mut rows);
                 rows = ls;
+            }
+            // the model's words: a dot on the first row, the rest indented under it
+            for (k, l) in rows.iter_mut().enumerate() {
+                let lead = if k == 0 && whole { Span::styled("● ", Style::new().fg(theme::orange())) } else { Span::raw("  ") };
+                l.spans.insert(0, lead);
             }
             rows
         }
@@ -4000,6 +4016,32 @@ const DIFF_ROWS: usize = 40; // an edit longer than this shows its start, then "
 
 /// An edit as Claude Code shows it: unchanged lines around it dim, removed red, added green.
 /// A plain line diff: the common start and end are context, the middle is what changed.
+/// Lines an edit removes and adds, not counting the unchanged lines around it (same cut as diff_lines).
+fn edit_counts(old: &str, new: &str) -> (usize, usize) {
+    let (o, n): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let pre = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
+    let suf = o[pre..].iter().rev().zip(n[pre..].iter().rev()).take_while(|(a, b)| a == b).count();
+    (o.len() - pre - suf, n.len() - pre - suf)
+}
+
+/// What a finished tool adds to its row: the first line of its result, minus what the row
+/// already says (an edit's own path) and the line-number gutter of a read.
+fn result_hint(tool: &str, result: &str) -> String {
+    let first = result.lines().next().unwrap_or("");
+    match tool {
+        "edit_file" | "write_file" if first.starts_with("edited ") || first.starts_with("wrote ") || first.starts_with("created ") => {
+            // keep any warning after the path (a syntax check, an LSP note); drop the path
+            let rest: Vec<&str> = result.lines().skip(1).filter(|l| !l.trim().is_empty()).collect();
+            if rest.is_empty() { "done".into() } else { clip(rest[0], 100) }
+        }
+        "read_file" => {
+            let body = first.split_once('\t').filter(|(n, _)| n.trim().parse::<usize>().is_ok()).map_or(first, |(_, b)| b);
+            clip(body.trim(), 100)
+        }
+        _ => clip(first, 100),
+    }
+}
+
 fn diff_lines(old: &str, new: &str, w: usize) -> Vec<Line<'static>> {
     let (o, n): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
     let pre = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
@@ -4072,11 +4114,12 @@ fn draw_picker(f: &mut Frame, p: &Picker) -> (Rect, usize) {
     let hits = p.hits();
     let area = f.area();
     let w = area.width.saturating_sub(4).min(80);
-    let h = (hits.len() as u16 + 4).clamp(6, area.height.saturating_sub(4).max(6)).min(area.height);
+    // group headings take rows too: size by rows, not hits, or the last group's items fall off
+    let h = (p.rows().len() as u16 + 3).clamp(6, area.height.saturating_sub(4).max(6)).min(area.height);
     let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
     f.render_widget(Clear, r);
     let block = Block::bordered().border_style(Style::new().fg(theme::line()))
-        .title(format!(" {} ", p.title)).title_bottom(Line::styled(" ↑↓ move · type to filter · Enter pick · Esc close ", Style::new().fg(theme::dim())));
+        .title(Line::styled(format!(" {} ", p.title), theme::bold(theme::ink()))).title_bottom(Line::styled(" ↑↓ move · type to filter · Enter pick · Esc close ", Style::new().fg(theme::dim())));
     let inner = block.inner(r);
     f.render_widget(block, r);
     let mut lines = vec![Line::from(vec![Span::styled("search: ", Style::new().fg(theme::dim())), Span::raw(p.filter.clone()), Span::styled("▏", Style::new().fg(theme::orange()))])];
@@ -4605,5 +4648,32 @@ mod agent_cmd_tests {
         assert_eq!((s.provider.as_str(), s.model.as_str(), s.agent.as_deref()), ("openai", "gpt-5", Some("reviewer")));
         let names: Vec<&str> = s.tools.iter().filter_map(|t| t["function"]["name"].as_str()).collect();
         assert_eq!(names, vec!["read_file", "grep"]);
+    }
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+
+    #[test]
+    fn edit_counts_skip_the_unchanged_lines_around_it() {
+        assert_eq!(edit_counts("def add(a, b):\n    return a + b", "def add(a, b):\n    \"\"\"Sum.\"\"\"\n    return a + b"), (0, 1));
+        assert_eq!(edit_counts("a\nb\nc", "a\nX\nc"), (1, 1));
+        assert_eq!(edit_counts("a\nb", ""), (2, 0));
+    }
+
+    #[test]
+    fn result_hint_drops_what_the_row_already_says() {
+        assert_eq!(result_hint("edit_file", "edited /tmp/x/main.py"), "done");
+        assert_eq!(result_hint("edit_file", "edited /tmp/x/main.py\nsyntax error at line 3"), "syntax error at line 3");
+        assert_eq!(result_hint("read_file", "1\tdef add(a, b):\n2\t    return a"), "def add(a, b):");
+        assert_eq!(result_hint("edit_file", "error: old text not found"), "error: old text not found");
+        assert_eq!(result_hint("bash", "exit 0"), "exit 0");
+    }
+
+    #[test]
+    fn previews_are_plain_words() {
+        assert_eq!(first_line("\n## Added `add()` and **mul**"), "Added add() and mul");
+        assert_eq!(first_line("- ran `python main.py`"), "ran python main.py");
     }
 }

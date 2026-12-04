@@ -17,6 +17,7 @@ mod mcp;
 mod memory;
 mod notify;
 mod osc8;
+mod policy;
 mod hooks;
 mod hub;
 mod inline;

@@ -245,6 +245,21 @@ pub fn walk(
     lead_seen_days_ago: &dyn Fn(&str) -> Option<u64>,
     accepted_reroots: &[String],
 ) -> Policy {
+    walk_known(repo, chain, pinned_genesis, key_of, lead_seen_days_ago, accepted_reroots, &BTreeSet::new())
+}
+
+/// Like `walk`, but versions in `known` (hashes this machine already checked) aren't checked
+/// again against today's keys or today's "lead last seen": a lead on a new machine has a new key,
+/// and a lead who comes back after a reroot must not undo it. The hash chain still has to hold.
+pub fn walk_known(
+    repo: &str,
+    chain: &[Version],
+    pinned_genesis: Option<&str>,
+    key_of: &dyn Fn(&str) -> Option<String>,
+    lead_seen_days_ago: &dyn Fn(&str) -> Option<u64>,
+    accepted_reroots: &[String],
+    known: &BTreeSet<String>,
+) -> Policy {
     let mut policy = Policy::default();
     let Some(first) = chain.first() else { return policy; };
 
@@ -265,8 +280,10 @@ pub fn walk(
     if !gen_leads.iter().any(|l| l == &first.by) {
         return freeze(&mut policy, format!("version 1 signer {} isn't in leads", first.by));
     }
-    if let Err(e) = verify_sig(key_of, &first.by, &first.sig, &canonical(repo, first), "version 1") {
-        return freeze(&mut policy, e);
+    if !known.contains(&gen_hash) {
+        if let Err(e) = verify_sig(key_of, &first.by, &first.sig, &canonical(repo, first), "version 1") {
+            return freeze(&mut policy, e);
+        }
     }
 
     policy.head = gen_hash.clone();
@@ -289,12 +306,14 @@ pub fn walk(
             break;
         }
         let canon = canonical(repo, ver);
-        if let Err(e) = verify_sig(key_of, &ver.by, &ver.sig, &canon, &format!("version {}", ver.v)) {
-            policy.frozen = Some(e);
-            break;
-        }
-
         let ver_hash = hash(repo, ver);
+        let checked = known.contains(&ver_hash);
+        if !checked {
+            if let Err(e) = verify_sig(key_of, &ver.by, &ver.sig, &canon, &format!("version {}", ver.v)) {
+                policy.frozen = Some(e);
+                break;
+            }
+        }
         match ver.kind.as_str() {
             "grant" => {
                 let (Some(target), Some(role_name)) = (
@@ -374,10 +393,10 @@ pub fn walk(
                     break;
                 };
                 let what = format!("version {} cosign", ver.v);
-                if let Some(err) = ver
+                if let Some(err) = (!checked).then_some(()).and_then(|_| ver
                     .cosign
                     .iter()
-                    .find_map(|cs| verify_sig(key_of, &cs.by, &cs.sig, &canon, &what).err())
+                    .find_map(|cs| verify_sig(key_of, &cs.by, &cs.sig, &canon, &what).err()))
                 {
                     policy.frozen = Some(err);
                     break;
@@ -397,8 +416,7 @@ pub fn walk(
                     break;
                 }
 
-                if let Some((lead, days)) = policy
-                    .leads()
+                if let Some((lead, days)) = (!checked).then(|| policy.leads()).unwrap_or_default()
                     .into_iter()
                     .filter_map(|l| lead_seen_days_ago(&l).filter(|&d| d < 14).map(|d| (l, d)))
                     .next()
@@ -474,6 +492,21 @@ pub fn best(
     lead_seen_days_ago: &dyn Fn(&str) -> Option<u64>,
     accepted_reroots: &[String],
 ) -> Policy {
+    best_known(repo, chains, known_head, pinned_genesis, key_of, lead_seen_days_ago, accepted_reroots, &BTreeSet::new())
+}
+
+/// `best` with the hashes this machine already checked (see `walk_known`).
+#[allow(clippy::too_many_arguments)]
+pub fn best_known(
+    repo: &str,
+    chains: &[Vec<Version>],
+    known_head: Option<&str>,
+    pinned_genesis: Option<&str>,
+    key_of: &dyn Fn(&str) -> Option<String>,
+    lead_seen_days_ago: &dyn Fn(&str) -> Option<u64>,
+    accepted_reroots: &[String],
+    known: &BTreeSet<String>,
+) -> Policy {
     if chains.is_empty() {
         return Policy::default();
     }
@@ -486,7 +519,7 @@ pub fn best(
 
     let (mut good, mut frozen): (Vec<Cand<'_>>, Vec<Cand<'_>>) = (Vec::new(), Vec::new());
     for chain in chains {
-        let policy = walk(repo, chain, pinned_genesis, key_of, lead_seen_days_ago, accepted_reroots);
+        let policy = walk_known(repo, chain, pinned_genesis, key_of, lead_seen_days_ago, accepted_reroots, known);
         let hashes = chain.iter().map(|v| hash(repo, v)).collect();
         let cand = Cand { chain, hashes, policy };
         if cand.policy.frozen.is_some() { frozen.push(cand); } else { good.push(cand); }

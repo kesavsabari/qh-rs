@@ -16,7 +16,7 @@ use std::path::PathBuf;
 /// A policy older than this runs nothing on its own (auto → ask).
 pub const STALE_AFTER: u64 = 600;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Roles {
     /// the chain we follow and publish
     pub chain: Vec<Version>,
@@ -33,6 +33,9 @@ pub struct Roles {
     pub synced: u64,
     /// our narrowing per teammate, on this machine only
     pub limits: BTreeMap<String, Limit>,
+    /// teammates whose role a dropped (crossed) change touched: held at member or less until a
+    /// later change names them again or we clear it. Deny wins on a fork (R3).
+    pub held: BTreeMap<String, String>,
     told: Vec<String>,
 }
 
@@ -47,7 +50,8 @@ impl Roles {
         let pin = v["pin"].as_str().unwrap_or("").to_string();
         let reroots: Vec<String> = serde_json::from_value(v["reroots"].clone()).unwrap_or_default();
         let limits = serde_json::from_str(&std::fs::read_to_string(file("team-limits", repo)).unwrap_or_default()).unwrap_or_default();
-        let mut r = Roles { chain, pin, reroots, off: v["off"].as_bool().unwrap_or(false), limits, ..Default::default() };
+        let held = serde_json::from_value(v["held"].clone()).unwrap_or_default();
+        let r = Roles { chain, pin, reroots, off: v["off"].as_bool().unwrap_or(false), limits, held, ..Default::default() };
         // the saved chain is checked again (with teammates' pinned keys) at the first board read;
         // until then `decide` runs nothing on its own
         r
@@ -56,7 +60,7 @@ impl Roles {
     pub fn save(&self, repo: &str) {
         let p = file("team-policy", repo);
         let _ = std::fs::create_dir_all(p.parent().unwrap_or(&p));
-        let _ = std::fs::write(&p, json!({"chain": self.chain, "pin": self.pin, "reroots": self.reroots, "off": self.off}).to_string());
+        let _ = std::fs::write(&p, json!({"chain": self.chain, "pin": self.pin, "reroots": self.reroots, "off": self.off, "held": self.held}).to_string());
         let l = file("team-limits", repo);
         let _ = std::fs::create_dir_all(l.parent().unwrap_or(&l));
         let _ = std::fs::write(&l, serde_json::to_string(&self.limits).unwrap_or_default());
@@ -93,7 +97,10 @@ impl Roles {
         }
         let known = (!self.pin.is_empty() && self.policy.v > 0).then(|| self.policy.head.clone());
         let pin = (!self.pin.is_empty()).then(|| self.pin.clone());
-        let p = policy::best(repo, &cands, known.as_deref(), pin.as_deref(), key_of, seen_days, &self.reroots);
+        // what we already checked stays checked (the saved chain was checked before it was saved):
+        // only versions new to us need today's keys
+        let checked: std::collections::BTreeSet<String> = if !self.pin.is_empty() { self.chain.iter().map(|v| policy::hash(repo, v)).collect() } else { Default::default() };
+        let p = policy::best_known(repo, &cands, known.as_deref(), pin.as_deref(), key_of, seen_days, &self.reroots, &checked);
         if p.v == 0 {
             // nothing usable: keep the last good policy (R3)
             if let Some(why) = &p.frozen {
@@ -126,9 +133,32 @@ impl Roles {
             self.tell(format!("reroot {h}"), format!("team roles: {} ask to become leads (no lead seen for 14 days). /roles reroot accept, if you agree",
                 leads.join(", ")), &mut out);
         }
+        // a change on the losing side of a fork may have been a revoke: whoever it touched is held
+        // at member until someone decides again, so a crossed fork never undoes a take-away
+        let newer = &won[(self.policy.v as usize).min(won.len())..];
+        for v in newer {
+            if let Some(l) = v.body["login"].as_str() {
+                if self.held.remove(l).is_some() {
+                    out.push(format!("team roles: {l} is no longer on hold ({} decided again)", v.by));
+                }
+            }
+        }
         for v in &p.lost {
-            self.tell(format!("lost {}", policy::hash(repo, v)), format!(
-                "team roles: {}'s change ({}) crossed with another and was dropped; they can make it again", v.by, v.kind), &mut out);
+            let h = policy::hash(repo, v);
+            let touched: Vec<String> = match v.kind.as_str() {
+                "grant" | "revoke" => v.body["login"].as_str().map(|l| vec![l.to_string()]).unwrap_or_default(),
+                "define-role" | "delete-role" => {
+                    let name = v.body["role"]["name"].as_str().or(v.body["name"].as_str()).unwrap_or("");
+                    p.roles.iter().filter(|(_, r)| r.as_str() == name).map(|(l, _)| l.clone()).collect()
+                }
+                _ => vec![],
+            };
+            for l in &touched {
+                self.held.entry(l.clone()).or_insert_with(|| h.clone());
+            }
+            let hold = if touched.is_empty() { String::new() } else { format!(". Until then {} {} held at member", touched.join(", "), if touched.len() == 1 { "is" } else { "are" }) };
+            self.tell(format!("lost {h}"), format!(
+                "team roles: {}'s change ({}) crossed with another and was dropped; they can make it again{hold}", v.by, v.kind), &mut out);
         }
         if self.policy.v != p.v || self.policy.head != p.head {
             for line in changes(&self.policy, &p) {
@@ -156,8 +186,27 @@ impl Roles {
         if !self.active() {
             return today;
         }
-        let team = self.policy.allowed(login, action, self.limits.get(login), self.stale(now));
+        let mut team = self.policy.allowed(login, action, self.limits.get(login), self.stale(now));
+        if self.held.contains_key(login) {
+            let member = policy::builtins().into_iter().find(|r| r.name == "member").map(|r| r.actions).unwrap_or_default();
+            let base = if action == "ask-auto" { "ask" } else { action };
+            team = match team {
+                Decision::Deny(w) => Decision::Deny(w),
+                _ if !member.iter().any(|a| a == base) => Decision::Deny(format!("{login}'s role is on hold: two role changes crossed (/roles why {login})")),
+                Decision::Auto if matches!(action, "work" | "ask" | "auto-accept") => Decision::Ask,
+                d => d,
+            };
+        }
         combine(action, today, team)
+    }
+
+    /// We looked at a held teammate and are happy with their role as the chain has it.
+    pub fn clear_hold(&mut self, repo: &str, login: &str) -> bool {
+        let had = self.held.remove(login).is_some();
+        if had {
+            self.save(repo);
+        }
+        had
     }
 
     /// Next version, signed by us, checked against the chain before it's kept.
@@ -242,7 +291,11 @@ fn changes(old: &Policy, new: &Policy) -> Vec<String> {
             out.push(format!("role {name} deleted"));
         }
     }
-    out.truncate(8);
+    if out.len() > 8 {
+        let more = out.len() - 7;
+        out.truncate(7);
+        out.push(format!("and {more} more changes: /roles log"));
+    }
     out
 }
 
@@ -371,5 +424,70 @@ mod tests {
         mine.refresh("o/r", "kesav", vec![forged], &key_of, &|_| Some(0), &|_| true, 3);
         assert_eq!(mine.policy.role("dave").name, "member");
         assert_eq!(mine.policy.v, 1);
+    }
+
+    #[test]
+    fn a_revoke_lost_in_a_fork_still_holds_them_at_member() {
+        let (k, d, mut m) = keys();
+        let p = StaticSecret::from([3; 32]);
+        m.insert("priya".to_string(), crate::teamcrypto::sign_pub(&p));
+        let key_of = |l: &str| m.get(l).cloned();
+        let mut base = Roles::default();
+        base.propose("o/r", &k, "kesav", "genesis", json!({"leads": ["kesav", "priya"]}), &key_of, 1).unwrap();
+        base.propose("o/r", &k, "kesav", "grant", json!({"login": "dave", "role": "maintainer"}), &key_of, 2).unwrap();
+        // kesav revokes dave; at the same time priya makes two other changes: her branch is longer
+        let mut ks = base.clone();
+        ks.propose("o/r", &k, "kesav", "revoke", json!({"login": "dave"}), &key_of, 3).unwrap();
+        let mut pr = base.clone();
+        pr.propose("o/r", &p, "priya", "grant", json!({"login": "eve", "role": "trusted"}), &key_of, 3).unwrap();
+        pr.propose("o/r", &p, "priya", "grant", json!({"login": "fay", "role": "trusted"}), &key_of, 4).unwrap();
+        let mut mine = base.clone();
+        mine.limits.insert("dave".into(), Limit { auto_accept: true, ..Default::default() });
+        let out = mine.refresh("o/r", "sam", vec![ks.chain.clone(), pr.chain.clone()], &key_of, &|_| Some(0), &|_| true, 5);
+        assert_eq!(mine.policy.v, 4);
+        assert_eq!(mine.policy.role("dave").name, "maintainer", "the longer branch wins");
+        assert!(out.iter().any(|l| l.contains("dave is held at member")), "{out:?}");
+        // but the dropped revoke still takes away: no run, no work on its own
+        assert!(matches!(mine.decide(None, "dave", "run", 5), Decision::Deny(_)));
+        assert_eq!(mine.decide(None, "dave", "work", 5), Decision::Ask);
+        assert_eq!(mine.decide(Some("trusted"), "dave", "ask", 5), Decision::Ask);
+        // a lead decides again: the hold lifts
+        let mut next = pr.clone();
+        next.propose("o/r", &p, "priya", "grant", json!({"login": "dave", "role": "trusted"}), &key_of, 6).unwrap();
+        let out = mine.refresh("o/r", "sam", vec![next.chain.clone()], &key_of, &|_| Some(0), &|_| true, 6);
+        assert!(mine.held.is_empty(), "{out:?}");
+        let _ = d;
+    }
+
+    #[test]
+    fn a_lead_on_a_new_machine_doesnt_freeze_what_we_already_checked() {
+        let (k, _, m) = keys();
+        let key_of = |l: &str| m.get(l).cloned();
+        let mut lead = Roles::default();
+        lead.propose("o/r", &k, "kesav", "genesis", json!({"leads": ["kesav"]}), &key_of, 1).unwrap();
+        lead.propose("o/r", &k, "kesav", "grant", json!({"login": "dave", "role": "trusted"}), &key_of, 2).unwrap();
+        let mut mine = Roles::default();
+        mine.refresh("o/r", "sam", vec![lead.chain.clone()], &key_of, &|_| Some(0), &|_| true, 3);
+        assert_eq!(mine.policy.v, 2);
+        // kesav's new laptop: a new key (pinned through the board as usual), next change signed with it
+        let k2 = StaticSecret::from([9; 32]);
+        let mut m2 = m.clone();
+        m2.insert("kesav".to_string(), crate::teamcrypto::sign_pub(&k2));
+        let key2 = |l: &str| m2.get(l).cloned();
+        let v = Version { v: 3, prev: lead.policy.head.clone(), kind: "grant".into(), by: "kesav".into(), at: 4,
+                          body: json!({"login": "eve", "role": "trusted"}), cosign: vec![], sig: String::new() };
+        let mut chain = lead.chain.clone();
+        chain.push(policy::sign("o/r", &k2, v));
+        // after a restart too: the saved chain counts as checked
+        let mut restarted = Roles { chain: mine.chain.clone(), pin: mine.pin.clone(), ..Default::default() };
+        for r in [&mut mine, &mut restarted] {
+            r.refresh("o/r", "sam", vec![chain.clone()], &key2, &|_| Some(0), &|_| true, 5);
+            assert_eq!(r.policy.v, 3, "{:?}", r.policy.frozen);
+            assert_eq!(r.policy.role("eve").name, "trusted");
+        }
+        // someone new still checks every version against today's keys (and the old ones fail)
+        let mut fresh = Roles::default();
+        fresh.refresh("o/r", "zoe", vec![chain], &key2, &|_| Some(0), &|_| true, 5);
+        assert!(fresh.policy.v < 3);
     }
 }

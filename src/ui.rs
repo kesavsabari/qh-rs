@@ -687,7 +687,7 @@ pub fn run(hub: Arc<Hub>, tx: Sender<Ui>, rx: Receiver<Ui>) -> std::io::Result<(
             KEYS_PAUSED.store(true, std::sync::atomic::Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(80));
             let _ = execute!(std::io::stdout(), event::DisableBracketedPaste, event::DisableMouseCapture, event::DisableFocusChange);
-            ratatui::restore();
+            let _ = ratatui::try_restore(); // never prints: the terminal may be gone
             let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| if cfg!(windows) { "notepad".into() } else { "vi".into() });
             let mut words = editor.split_whitespace();
             let ran = std::process::Command::new(words.next().unwrap_or("vi")).args(words).arg(&path).status();
@@ -709,7 +709,7 @@ pub fn run(hub: Arc<Hub>, tx: Sender<Ui>, rx: Receiver<Ui>) -> std::io::Result<(
             KEYS_PAUSED.store(true, std::sync::atomic::Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(80)); // let an in-flight poll finish
             let _ = execute!(std::io::stdout(), event::DisableBracketedPaste, event::DisableMouseCapture, event::DisableFocusChange);
-            ratatui::restore();
+            let _ = ratatui::try_restore(); // never prints: the terminal may be gone
             let cwd = app.hub.get(&app.active).map(|m| m.cwd()).unwrap_or_default();
             let prev = std::env::current_dir().ok();
             let _ = std::env::set_current_dir(&cwd);
@@ -745,7 +745,7 @@ pub fn run(hub: Arc<Hub>, tx: Sender<Ui>, rx: Receiver<Ui>) -> std::io::Result<(
         }
     };
     let _ = execute!(std::io::stdout(), event::DisableBracketedPaste, event::DisableMouseCapture, event::DisableFocusChange);
-    ratatui::restore();
+    let _ = ratatui::try_restore(); // never prints: the terminal may be gone
     crate::team::stop_and_flush(); // tell teammates we left
     res
 }

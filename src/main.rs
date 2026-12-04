@@ -407,7 +407,9 @@ fn main() {
     browser::shutdown();
     lsp::shutdown();
     if let Err(e) = r {
-        eprintln!("{e}");
+        // the terminal may be gone (window closed, ssh dropped): eprintln! would panic on that write
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{e}");
     }
 }
 
@@ -425,7 +427,7 @@ fn killed() {
 
 fn killed_tui() {
     killed();
-    ratatui::restore();
+    let _ = ratatui::try_restore(); // never prints: the terminal may be gone
 }
 
 /// When a non-local provider has no saved key / sign-in, return a clear error naming `qh login`.

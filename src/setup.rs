@@ -125,7 +125,7 @@ fn pick(title: &str, help: &str, items: &mut [Item], multi: bool, filter: bool) 
             _ => {}
         }
     };
-    ratatui::restore();
+    let _ = ratatui::try_restore(); // never prints: the terminal may be gone
     result
 }
 
@@ -155,7 +155,7 @@ fn input(title: &str, help: &str, hidden: bool) -> Option<String> {
             _ => {}
         }
     };
-    ratatui::restore();
+    let _ = ratatui::try_restore(); // never prints: the terminal may be gone
     result
 }
 

@@ -297,6 +297,15 @@ fn next_fork_name(base: &str, existing: &[String]) -> String {
 }
 
 /// The first non-empty line as plain words: a one-line preview shows no markdown marks.
+/// A built-in command's message starts with the command you typed (`/review main\n\n<prompt>`);
+/// show that line instead of the long prompt. Typed messages never start with `/` (that runs a command).
+fn typed(text: &str) -> &str {
+    match text.split_once("\n\n") {
+        Some((head, _)) if head.starts_with('/') && !head.contains('\n') => head,
+        _ => text,
+    }
+}
+
 fn first_line(s: &str) -> String {
     let l = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
     let l = l.trim_start_matches('#').trim_start();
@@ -655,9 +664,22 @@ pub fn run(hub: Arc<Hub>, tx: Sender<Ui>, rx: Receiver<Ui>) -> std::io::Result<(
     if crate::sandbox::enabled(&hub.cfg) {
         if let Some(s) = crate::sandbox_windows::offer_once() { app.note(&active, s) }
     }
+    let mut links = crate::osc8::Links::default();
+    let links_on = crate::osc8::enabled();
+    let mut links_area = Rect::default();
     let res = 'run: loop {
-        if let Err(e) = term.draw(|f| app.draw(f)) {
-            break Err(e);
+        match term.draw(|f| app.draw(f)) {
+            Err(e) => break Err(e),
+            // paths and URLs on screen become clickable (OSC 8), after the frame is out
+            Ok(done) if links_on => {
+                if done.area != links_area {
+                    links.reset();
+                    links_area = done.area;
+                }
+                let cwd = app.hub.get(&app.active).map(|m| m.cwd()).unwrap_or_default();
+                let _ = links.paint(done.buffer, &cwd, &mut std::io::stdout());
+            }
+            Ok(_) => {}
         }
         let drawn = Instant::now();
         // the map and a working tab's spinner animate, so they redraw on a timer; otherwise wait for something to happen
@@ -702,6 +724,7 @@ pub fn run(hub: Arc<Hub>, tx: Sender<Ui>, rx: Receiver<Ui>) -> std::io::Result<(
             let _ = execute!(std::io::stdout(), event::EnableBracketedPaste, event::EnableFocusChange);
             if app.hub.cfg.mouse { let _ = execute!(std::io::stdout(), event::EnableMouseCapture); }
             let _ = term.clear();
+            links.reset();
             if let Some(d) = path.parent() { crate::memory::reindex(d) }
             let a = app.active.clone();
             match ran {
@@ -737,6 +760,7 @@ pub fn run(hub: Arc<Hub>, tx: Sender<Ui>, rx: Receiver<Ui>) -> std::io::Result<(
             let _ = execute!(std::io::stdout(), event::EnableBracketedPaste, event::EnableFocusChange);
             if app.hub.cfg.mouse { let _ = execute!(std::io::stdout(), event::EnableMouseCapture); }
             let _ = term.clear();
+            links.reset();
             let a = app.active.clone();
             if let Err(e) = &res { app.err(&a, format!("team setup: {e}")) }
             if ok && !crate::team::running() {
@@ -954,7 +978,7 @@ impl App {
                     let body = c.strip_prefix(SIDE_FORK_PREFIX).unwrap_or(c).to_string();
                     v.push(Item::Side { title, body, open: false });
                 } else {
-                    v.push(Item::User(clip(c, 500)));
+                    v.push(Item::User(clip(typed(c), 500)));
                 }
             } else {
                 v.push(Item::Reply(c.to_string()));
@@ -1855,7 +1879,8 @@ impl App {
             self.view(&a).push(Item::User(shown.to_string()));
             self.start_clock(&a);
         }
-        self.hub.send(&a, prompt, "user", 0, None);
+        // the command leads the message, so the chat, /rewind and a reload show what you typed
+        self.hub.send(&a, &format!("{shown}\n\n{prompt}"), "user", 0, None);
     }
 
     /// `/rewind`: your messages, newest first, with how many files changed after each.
@@ -1864,7 +1889,7 @@ impl App {
         let Some(m) = self.hub.get(&a) else { return };
         let msgs = lock(&m.msgs).clone();
         let turns = lock(&m.turn).ckpt.turns();
-        let users: Vec<String> = msgs.iter().filter(|x| context::role(x) == "user").map(|x| context::content(x).to_string()).collect();
+        let users: Vec<String> = msgs.iter().filter(|x| context::role(x) == "user").map(|x| typed(context::content(x)).to_string()).collect();
         let mut all = vec![];
         for (n, text) in users.iter().enumerate().rev().take(40) {
             if text.trim().is_empty() { continue }
@@ -2460,7 +2485,7 @@ impl App {
                 if only != "files" {
                     let mut msgs = lock(&m.msgs);
                     if let Some(i) = msgs.iter().enumerate().filter(|(_, x)| context::role(x) == "user").nth(turn).map(|(i, _)| i) {
-                        prompt = context::content(&msgs[i]).to_string();
+                        prompt = typed(context::content(&msgs[i])).to_string();
                         msgs.truncate(i);
                         crate::session::save(&lock(&m.session), &msgs);
                         m.touched(&msgs);

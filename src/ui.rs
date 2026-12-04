@@ -69,7 +69,7 @@ Ctrl+Y  side chat (again: switch focus) · Ctrl+F  keep side chat in main";
 
 
 /// What the `/` autocomplete offers; custom commands are added from .qh/commands.
-const COMMANDS: [(&str, &str); 56] = [
+const COMMANDS: [(&str, &str); 57] = [
     ("/memory", "what qh remembers: list, open, edit, forget"),
     ("/btw", "side chat on a message; it isn't added to the main chat"),
     ("/model", "pick this tab's model"), ("/provider", "connect providers: sign in, keys"),
@@ -84,7 +84,7 @@ const COMMANDS: [(&str, &str); 56] = [
     ("/msg", "message another tab"), ("/sessions", "saved sessions"), ("/allow", "auto-approve rules; /allow localhost:3000 lets the browser open it"), ("/sandbox", "what commands and tools may touch"),
     ("/tasks", "background tasks; /tasks stop <id>"), ("/review", "review changes, a PR or a branch"), ("/init", "write AGENTS.md"), ("/rewind", "go back to before a message"), ("/export", "session as Markdown"),
     ("/release", "let held messages through"), ("/pause", "hold automatic messaging"), ("/resume", "resume messaging"),
-    ("/mcp", "MCP servers"), ("/team", "your team: start or join; in a team, opens the team room (Ctrl+T)"), ("/roles", "team roles: who may do what on your machine"), ("/relay", "relay server for teammates nothing else reaches"), ("/agents", "open a tab with a custom agent"), ("/commands", "your own /commands"), ("/help", "everything"), ("/docs", "open the docs in your browser"), ("/update", "install the newest qh"), ("/project", "switch project (Ctrl+P)"),
+    ("/mcp", "MCP servers"), ("/team", "your team: start or join; in a team, opens the team room (Ctrl+T)"), ("/roles", "team roles: who may do what on your machine"), ("/stop", "stop a worker this tab spawned (Ctrl+X)"), ("/relay", "relay server for teammates nothing else reaches"), ("/agents", "open a tab with a custom agent"), ("/commands", "your own /commands"), ("/help", "everything"), ("/docs", "open the docs in your browser"), ("/update", "install the newest qh"), ("/project", "switch project (Ctrl+P)"),
     ("/image", "attach an image to your next message (Ctrl+V pastes one)"),
     ("/anyway", "let this tab edit what a teammate is changing"),
     ("/answers", "may teammates' agents ask yours: auto · ask · off"),
@@ -381,6 +381,8 @@ struct App {
     tick_at: Instant,
     /// per session: when its current turn started, what it's doing, how much it has written
     clocks: HashMap<String, Clock>,
+    /// workers seen working, and when each stopped (a finished one stays in the panel a while)
+    worker_end: HashMap<String, Option<Instant>>,
     /// per session: what you sent while it worked, pinned under the turn until that turn ends
     queued: HashMap<String, Vec<String>>,
     /// a guess at your next message per tab (shown greyed, Tab takes it), with the message count it was made at
@@ -951,7 +953,7 @@ impl App {
     fn blank(hub: Arc<Hub>) -> App {
         App {
             project: std::path::PathBuf::new(),
-            hub, tx: None, views: HashMap::new(), side: None, next_side_id: 0, side_rect: Rect::default(), sel: None, screen: None, clocks: HashMap::new(), queued: HashMap::new(), suggested: Arc::default(),
+            hub, tx: None, views: HashMap::new(), side: None, next_side_id: 0, side_rect: Rect::default(), sel: None, screen: None, clocks: HashMap::new(), worker_end: HashMap::new(), queued: HashMap::new(), suggested: Arc::default(),
             active: String::new(), grid: false, recent: vec![],
             log: VecDeque::new(), show_log: false, replies: false, input: vec![], cur: 0, chips: vec![], hist: vec![], hist_i: 0,
             confirms: VecDeque::new(), picker: None, secret: None, map: None,
@@ -1684,6 +1686,16 @@ impl App {
                 self.close_side();
                 self.quit = true;
             }
+            KeyCode::Char('x') if ctrl => {
+                let a = self.active.clone();
+                let running: Vec<(String, String)> = self.workers(&a).into_iter().filter(|w| w.1)
+                    .map(|w| (w.0.clone(), format!("{}  {}", w.0, w.2))).collect();
+                match running.len() {
+                    0 => self.note(&a, "no workers running in this tab"),
+                    1 => self.command(&format!("/stop {}", running[0].0)),
+                    _ => self.picker = Some(picker("stop which worker?", "/stop", running)),
+                }
+            }
             KeyCode::Char('y') if ctrl => {
                 if let Some(s) = self.side.as_mut() {
                     s.focused = true;
@@ -2094,6 +2106,13 @@ impl App {
                     },
                     _ => self.err(&a, "usage: /merge  ·  /merge --discard"),
                 }
+            }
+            "/stop" => {
+                if arg.is_empty() || self.hub.get(arg).is_none() {
+                    return self.err(&a, "usage: /stop <worker>  (Ctrl+X picks one)");
+                }
+                self.hub.interrupt(arg);
+                self.note(&a, format!("stopping {arg}"));
             }
             "/close" => {
                 if self.hub.names().len() == 1 {
@@ -3806,6 +3825,13 @@ then it's `git push -u origin {branch}` and `gh pr create --fill`.");
             f.render_widget(Paragraph::new(pinned), Rect { x: rows.x + 1, width: rows.width.saturating_sub(1), ..rows });
             chat
         } else { area };
+        let panel = self.worker_panel(name, area.width.saturating_sub(2) as usize);
+        let area = if !panel.is_empty() && area.height > panel.len() as u16 + 6 {
+            let n = panel.len() as u16;
+            let [chat, rows] = Layout::vertical([Constraint::Min(1), Constraint::Length(n)]).areas(area);
+            f.render_widget(Paragraph::new(panel), Rect { x: rows.x + 1, width: rows.width.saturating_sub(1), ..rows });
+            chat
+        } else { area };
         let v = self.views.entry(name.to_string()).or_default();
         let area = match spin {
             Some(line) if area.height > 4 => {
@@ -3921,6 +3947,50 @@ then it's `git push -u origin {branch}` and `gh pr create --fill`.");
             Span::styled(format!("{verb}…"), if hot { theme::fg(theme::orange()) } else { theme::fg(theme::ink2()) }),
             Span::styled(format!(" ({}{tok} · esc to stop)", dur(c.start.elapsed().as_secs())), theme::fg(theme::dim())),
         ]))
+    }
+
+    /// Workers `parent` spawned: (name, working, last step, seconds). Finished ones stay 30 s.
+    fn workers(&mut self, parent: &str) -> Vec<(String, bool, String, u64)> {
+        let mut out = vec![];
+        for n in self.hub.names() {
+            let Some(m) = self.hub.get(&n) else { continue };
+            if m.spawner != parent || n == parent { continue }
+            let working = matches!(m.status(), "working" | "waiting-model" | "confirm" | "held");
+            let end = self.worker_end.entry(n.clone()).or_insert(None);
+            if working { *end = None } else if end.is_none() { *end = Some(Instant::now()) }
+            let gone = end.is_some_and(|t| t.elapsed() >= Duration::from_secs(30));
+            if gone { continue }
+            let step = self.views.get(&n).and_then(|v| v.items.iter().rev().find_map(|i| match i {
+                Item::Tool { title, .. } => Some(title.clone()),
+                Item::Reply(r) if !working => Some(first_line(r)),
+                _ => None,
+            })).unwrap_or_else(|| if m.status() == "confirm" { "waiting for your yes".into() } else { "starting".into() });
+            let secs = self.clocks.get(&n).map_or(0, |c| c.start.elapsed().as_secs());
+            out.push((n, working, step, secs));
+        }
+        out
+    }
+
+    /// The live worker panel under a tab's chat: one line per worker it spawned.
+    fn worker_panel(&mut self, parent: &str, w: usize) -> Vec<Line<'static>> {
+        let ws = self.workers(parent);
+        if ws.is_empty() { return vec![] }
+        const FRAMES: [&str; 10] = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"];
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let running = ws.iter().filter(|x| x.1).count();
+        let mut lines = vec![Line::styled(format!("workers · {running} running{}", if running > 0 { " · Ctrl+X stops one" } else { "" }), theme::fg(theme::dim()))];
+        for (i, (n, working, step, secs)) in ws.iter().enumerate() {
+            let glyph = if *working { FRAMES[((ms / 120) as usize + i * 3) % FRAMES.len()] } else { "✓" };
+            let time = if *working { format!(" · {}", dur(*secs)) } else { " · done".to_string() };
+            let room = w.saturating_sub(n.chars().count() + time.chars().count() + 6);
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {glyph} "), theme::fg(if *working { theme::orange() } else { theme::dim() })),
+                Span::styled(n.clone(), theme::bold(if *working { theme::ink() } else { theme::ink2() })),
+                Span::styled(format!("  {}", clip(&step.replace('\n', " "), room)), theme::fg(theme::ink2())),
+                Span::styled(time, theme::fg(theme::dim())),
+            ]));
+        }
+        lines
     }
 
     /// The box at the top of a fresh tab: what this is, where, and three ways in.
@@ -5115,6 +5185,30 @@ mod paste_tests {
 
     fn hub() -> Arc<Hub> {
         Hub::new(crate::config::load_defaults(), Some(format!("paste-{}", std::process::id())), Box::new(|_, _| {}), true)
+    }
+
+    #[test]
+    fn workers_show_under_their_parent_and_ctrl_x_stops_one() {
+        let _env = crate::hub::tests::ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let h = hub();
+        h.paused.store(true, std::sync::atomic::Ordering::Relaxed);
+        let cwd = std::env::temp_dir();
+        h.add("lead", None, "", "user", None, false, Some(cwd.clone())).unwrap();
+        h.add("rev", None, "review", "lead", None, false, Some(cwd.clone())).unwrap();
+        h.add("other", None, "", "user", None, false, Some(cwd)).unwrap();
+        *lock(&h.get("rev").unwrap().status) = "working";
+        let mut app = App::blank(h.clone());
+        app.active = "lead".into();
+        app.views.entry("rev".into()).or_default().push(Item::Tool { title: "Read src/ui.rs".into(), args: String::new(), result: String::new(), open: false });
+        let panel: Vec<String> = app.worker_panel("lead", 80).iter().map(|l| l.spans.iter().map(|s| s.content.to_string()).collect()).collect();
+        assert!(panel[0].contains("1 running") && panel[1].contains("rev") && panel[1].contains("Read src/ui.rs"), "{panel:?}");
+        assert!(app.worker_panel("other", 80).is_empty(), "only the tab that spawned it");
+        app.handle(Ui::Term(TermEvent::Key(KeyEvent::new(KeyCode::Char('x'), ratatui::crossterm::event::KeyModifiers::CONTROL))));
+        assert!(h.get("rev").unwrap().cancel.load(std::sync::atomic::Ordering::Relaxed), "the one running worker stops");
+        // finished: still shown, marked done
+        *lock(&h.get("rev").unwrap().status) = "idle";
+        let panel: Vec<String> = app.worker_panel("lead", 80).iter().map(|l| l.spans.iter().map(|s| s.content.to_string()).collect()).collect();
+        assert!(panel[1].contains("done"), "{panel:?}");
     }
 
     /// The room draws no prompt: a paste must not vanish into the buffer it no longer shows.

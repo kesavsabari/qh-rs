@@ -148,10 +148,6 @@ impl RolesPage {
         info.people.len() + info.custom.len() + 1
     }
 
-    pub fn typing(&self) -> bool {
-        self.edit.as_ref().is_some_and(|e| e.at == 0)
-    }
-
     pub fn busy(&self) -> bool {
         self.edit.is_some() || self.pick.is_some()
     }

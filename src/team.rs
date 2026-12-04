@@ -3247,7 +3247,9 @@ fn request_done_in(repo: &str, session: &str, from: &str, text: &str, fin: &str)
     let summary = done_summary(fin);
     let need_dm = with(repo, |s| {
         let req_id = if s.active_req.get(session).is_some_and(|(f, _)| f == from) {
-            s.active_req.remove(session).map(|(_, id)| id)
+            let r = s.active_req.remove(session);
+            if let Some(r) = &r { s.active_req.retain(|_, x| x != r) }
+            r.map(|(_, id)| id)
         } else {
             let k = s.active_req.iter().find(|(_, (f, _))| f == from).map(|(k, _)| k.clone());
             k.and_then(|k| s.active_req.remove(&k)).map(|(_, id)| id)
@@ -8492,6 +8494,10 @@ pub(crate) mod tests {
         assert!(gate("send_message", json!({"to": "main", "text": "do it"})).is_some(), "nor to another tab");
         assert!(gate("web_fetch", json!({"url": "https://example.com"})).is_some(), "no web in the role");
         assert_eq!(gate("todo", json!({})), None);
+        // a worker that tab starts does the same work, under the same limits
+        inherit_work("tab-scope", "tab-child");
+        assert!(scope_block("tab-child", "bash", &json!({"cmd": "ls"}), &root).is_some());
+        assert_eq!(scope_block("tab-child", "write_file", &json!({"path": "src/x.js"}), &root), None);
         // your own work in the same tab, once theirs is done: no limits
         with(&slug, |s| s.active_req.clear());
         assert_eq!(gate("bash", json!({"cmd": "ls"})), None);
@@ -9308,6 +9314,17 @@ fn rel_in(root: &Path, cwd: &Path, raw: &str) -> Option<String> {
     Some(rel.to_string_lossy().replace('\\', "/"))
 }
 
+/// A worker `child` that `parent` spawned while doing a teammate's request: it works for that
+/// request too, under the same role (and its spending counts toward the same caps).
+pub fn inherit_work(parent: &str, child: &str) {
+    let Some((repo, _)) = work_in(parent) else { return };
+    with(&repo, |s| {
+        if let Some(r) = s.active_req.get(parent).cloned() {
+            s.active_req.insert(child.to_string(), r);
+        }
+    });
+}
+
 /// Count what a teammate's work in `tab` cost (USD), per request and per day.
 pub fn charge(tab: &str, usd: f64) {
     if usd <= 0.0 { return }
@@ -9357,7 +9374,6 @@ pub fn raise_cap(tab: &str) {
 /// What the Roles page shows.
 pub struct RolesInfo {
     pub active: bool,
-    pub version: u64,
     pub i_lead: bool,
     pub people: Vec<(String, String, String)>, // login, role, what it allows (plain words)
     pub custom: Vec<crate::policy::Role>,
@@ -9380,7 +9396,7 @@ pub fn roles_info() -> Option<RolesInfo> {
             let d = p.describe(&r);
             (l, r.name, d)
         }).collect();
-        RolesInfo { active: s.pol.active(), version: p.v, i_lead: p.is_lead(&s.me), people,
+        RolesInfo { active: s.pol.active(), i_lead: p.is_lead(&s.me), people,
                     custom: p.custom.values().cloned().collect(), holders, status }
     })
 }

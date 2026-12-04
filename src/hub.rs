@@ -1398,6 +1398,8 @@ Use tell_team (to=\"{who}\") to hand them work, or ask_team to ask them somethin
                     }
                     Err(e) => return format!("error: {e}"),
                 }
+                // a worker started inside a teammate's work does that work too: same team role limits
+                crate::team::inherit_work(&me.name, &name);
                 let hops = lock(&me.ctl).hops + 1;
                 self.send(&name, &format!("{task}\nYou are working in {} (relative paths resolve there).\n\
 When finished, reply with a short summary; it is sent back automatically.", cwd.display()),

@@ -337,6 +337,10 @@ struct App {
     side: Option<SidePane>,
     next_side_id: u64,
     side_rect: Rect,
+    /// a mouse drag selecting screen text: (start, end) as (col, row); copied when the button lifts
+    sel: Option<((u16, u16), (u16, u16))>,
+    /// the screen as last drawn while selecting, to read the selected text from
+    screen: Option<ratatui::buffer::Buffer>,
     active: String,
     grid: bool,
     recent: Vec<String>,
@@ -911,7 +915,7 @@ impl App {
     fn blank(hub: Arc<Hub>) -> App {
         App {
             project: std::path::PathBuf::new(),
-            hub, tx: None, views: HashMap::new(), side: None, next_side_id: 0, side_rect: Rect::default(),
+            hub, tx: None, views: HashMap::new(), side: None, next_side_id: 0, side_rect: Rect::default(), sel: None, screen: None,
             active: String::new(), grid: false, recent: vec![],
             log: VecDeque::new(), show_log: false, replies: false, input: vec![], cur: 0, chips: vec![], hist: vec![], hist_i: 0,
             confirms: VecDeque::new(), picker: None, secret: None, map: None,
@@ -2990,6 +2994,19 @@ $ARGUMENTS is replaced by what you type after the command".into()
     }
 
     fn draw(&mut self, f: &mut Frame) {
+        self.draw_ui(f);
+        if let Some((a, b)) = self.sel {
+            let buf = f.buffer_mut();
+            for (x, y) in sel_cells(a, b, buf.area) {
+                if let Some(c) = buf.cell_mut((x, y)) {
+                    c.set_style(Style::new().add_modifier(Modifier::REVERSED));
+                }
+            }
+            self.screen = Some(buf.clone());
+        }
+    }
+
+    fn draw_ui(&mut self, f: &mut Frame) {
         let [tabs, body, input_box, status, foot] = Layout::vertical([
             Constraint::Length(1), Constraint::Min(1), Constraint::Length(3), Constraint::Length(1), Constraint::Length(1),
         ]).areas(f.area());
@@ -3211,8 +3228,28 @@ $ARGUMENTS is replaced by what you type after the command".into()
                     }
                 }
             }
+            // drag to select, like a terminal without mouse capture: lifting the button copies it
+            K::Drag(MouseButton::Left) if self.picker.is_none() && self.map.is_none() => {
+                let start = self.sel.map(|(a, _)| a).unwrap_or((col, row));
+                self.sel = Some((start, (col, row)));
+            }
+            K::Up(MouseButton::Left) => {
+                if let (Some((a, b)), Some(buf)) = (self.sel.take(), self.screen.take()) {
+                    if a != b {
+                        let text = sel_text(&buf, a, b);
+                        if !text.trim().is_empty() {
+                            let how = copy_text(&text);
+                            let a = self.active.clone();
+                            self.note(&a, format!("copied {} characters{how}", text.chars().count()));
+                        }
+                    }
+                }
+                self.sel = None;
+            }
             K::Down(MouseButton::Left) if self.picker.is_none() && self.team_view.as_mut().is_some_and(|tv| tv.click(col, row)) => {}
             K::Down(MouseButton::Left) => {
+                self.sel = (self.picker.is_none() && self.map.is_none() && row > 0).then_some(((col, row), (col, row)));
+                self.screen = None;
                 if let Some(p) = self.picker.as_mut() {
                     if let Some((r, top)) = self.picker_rows {
                         if row >= r.y && row < r.y + r.height && col >= r.x && col < r.x + r.width {
@@ -4674,5 +4711,81 @@ mod row_tests {
     fn previews_are_plain_words() {
         assert_eq!(first_line("\n## Added `add()` and **mul**"), "Added add() and mul");
         assert_eq!(first_line("- ran `python main.py`"), "ran python main.py");
+    }
+}
+
+/// The screen cells between two points, in reading order (rows wrap like a terminal selection).
+fn sel_cells(a: (u16, u16), b: (u16, u16), area: Rect) -> Vec<(u16, u16)> {
+    let (s, e) = if (a.1, a.0) <= (b.1, b.0) { (a, b) } else { (b, a) };
+    let mut out = vec![];
+    for y in s.1..=e.1.min(area.bottom().saturating_sub(1)) {
+        let x0 = if y == s.1 { s.0 } else { area.x };
+        let x1 = if y == e.1 { e.0 } else { area.right().saturating_sub(1) };
+        out.extend((x0..=x1.min(area.right().saturating_sub(1))).map(|x| (x, y)));
+    }
+    out
+}
+
+/// The text under a selection, each row's trailing blanks trimmed.
+fn sel_text(buf: &ratatui::buffer::Buffer, a: (u16, u16), b: (u16, u16)) -> String {
+    let mut rows: Vec<String> = vec![];
+    let mut cur: Option<u16> = None;
+    for (x, y) in sel_cells(a, b, buf.area) {
+        if cur != Some(y) {
+            rows.push(String::new());
+            cur = Some(y);
+        }
+        if let (Some(c), Some(r)) = (buf.cell((x, y)), rows.last_mut()) {
+            r.push_str(c.symbol());
+        }
+    }
+    rows.iter().map(|r| r.trim_end()).collect::<Vec<_>>().join("\n")
+}
+
+/// Put text on the clipboard: the desktop's own tool when there is one, and OSC 52 always, which
+/// most terminals honour (and which reaches your own machine's clipboard over ssh). Returns how.
+fn copy_text(text: &str) -> &'static str {
+    use std::io::Write;
+    let tools: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else if cfg!(windows) {
+        &[("clip", &[])]
+    } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"])]
+    } else {
+        &[("xclip", &["-selection", "clipboard"]), ("xsel", &["-ib"])]
+    };
+    let mut done = false;
+    for (prog, args) in tools {
+        let child = std::process::Command::new(prog).args(*args).stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+        if let Ok(mut c) = child {
+            let ok = c.stdin.take().is_some_and(|mut i| i.write_all(text.as_bytes()).is_ok());
+            // wl-copy stays behind to serve the clipboard: reap it off the UI thread
+            std::thread::spawn(move || { let _ = c.wait(); });
+            if ok { done = true; break }
+        }
+    }
+    let b64 = crate::image::b64(text.as_bytes());
+    let mut out = std::io::stdout();
+    let _ = write!(out, "\x1b]52;c;{b64}\x07");
+    let _ = out.flush();
+    if done { "" } else { " (through the terminal; if it didn't land, hold Shift while dragging)" }
+}
+
+#[cfg(test)]
+mod select_tests {
+    use super::*;
+    use ratatui::buffer::Buffer;
+
+    #[test]
+    fn a_drag_reads_like_a_terminal_selection() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 3));
+        buf.set_string(0, 0, "hello", Style::new());
+        buf.set_string(0, 1, "big world", Style::new());
+        buf.set_string(0, 2, "end", Style::new());
+        assert_eq!(sel_text(&buf, (1, 0), (2, 0)), "el");
+        assert_eq!(sel_text(&buf, (3, 0), (2, 1)), "lo\nbig", "rows wrap; trailing blanks go");
+        assert_eq!(sel_text(&buf, (2, 2), (3, 0)), "lo\nbig world\nend", "dragging upward is the same selection");
     }
 }

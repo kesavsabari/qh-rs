@@ -3806,7 +3806,30 @@ fn draw_view(f: &mut Frame, v: &mut View, area: Rect, replies: bool, head: Vec<L
     let need = h + v.scroll;
     let mut lines: Vec<Line<'static>> = vec![];
     let mut steps = 0; // tool calls folded away since the last item shown
+    // a run of two or more finished reads and searches shows as one row, like Claude Code's
+    let kinds: Vec<Option<Look>> = v.items.iter().map(look_kind).collect();
+    let mut grouped: HashMap<usize, Vec<Look>> = HashMap::new(); // last index of a run -> its kinds
+    let mut skip = vec![false; kinds.len()];
+    let mut k = 0;
+    while k < kinds.len() {
+        let run = kinds[k..].iter().take_while(|x| x.is_some()).count();
+        if run >= 2 {
+            for s in skip.iter_mut().skip(k).take(run - 1) { *s = true }
+            grouped.insert(k + run - 1, kinds[k..k + run].iter().flatten().copied().collect());
+        }
+        k += run.max(1);
+    }
     for (i, it) in v.items.iter().enumerate().rev() {
+        if !replies && skip[i] {
+            continue;
+        }
+        if let (false, Some(g)) = (replies, grouped.get(&i)) {
+            let mut ls = vec![look_row(g, width)];
+            ls.append(&mut lines);
+            lines = ls;
+            if lines.len() >= need { break }
+            continue;
+        }
         if replies && matches!(it, Item::Tool { .. }) {
             steps += 1;
             if i > 0 {
@@ -4246,6 +4269,34 @@ fn diff_lines(old: &str, new: &str, w: usize, at: Option<usize>) -> Vec<Line<'st
     v
 }
 
+/// What a folded, finished look-around step was, for grouping a run of them into one row.
+#[derive(Clone, Copy, PartialEq)]
+enum Look { File, Pattern, Web }
+
+fn look_kind(it: &Item) -> Option<Look> {
+    let Item::Tool { title, result, open: false, .. } = it else { return None };
+    if result.is_empty() || failed(result) { return None }
+    let head = title.split(HINT).next().unwrap_or("");
+    let head = head.strip_prefix('[').and_then(|r| r.split_once("] ")).map_or(head, |(_, r)| r);
+    if head.starts_with("▤ read ") { Some(Look::File) }
+    else if head.starts_with("⌕ grep ") || head.starts_with("⌕ references ") { Some(Look::Pattern) }
+    else if head.starts_with("⌕ search ") { Some(Look::Web) }
+    else { None }
+}
+
+/// `● Read 3 files, searched 2 patterns`
+fn look_row(g: &[Look], w: usize) -> Line<'static> {
+    let n = |k: Look| g.iter().filter(|x| **x == k).count();
+    let pl = |c: usize, one: &str, many: &str| format!("{c} {}", if c == 1 { one } else { many });
+    let mut parts = vec![];
+    if n(Look::File) > 0 { parts.push(format!("read {}", pl(n(Look::File), "file", "files"))) }
+    if n(Look::Pattern) > 0 { parts.push(format!("searched {}", pl(n(Look::Pattern), "pattern", "patterns"))) }
+    if n(Look::Web) > 0 { parts.push(format!("searched the web {}", pl(n(Look::Web), "time", "times"))) }
+    let mut text = parts.join(", ");
+    if let Some(c) = text.get(..1) { text = c.to_uppercase() + &text[1..] }
+    clip_line(Line::from(vec![Span::styled("● ", theme::fg(theme::added())), Span::styled(text, theme::fg(theme::ink2()))]), w)
+}
+
 /// Joins a tool row's title and its result hint; the row draws them on two lines.
 const HINT: &str = "\u{1f}";
 
@@ -4590,6 +4641,16 @@ mod alive_tests {
         edit_line(&mut a, "edited m.py");
         assert!(a.contains("\"_line\":3"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_and_searches_group_into_one_row() {
+        let t = |title: &str, result: &str| Item::Tool { title: format!("{title}{HINT}x"), args: "{}".into(), result: result.into(), open: false };
+        let g: Vec<Look> = [t("▤ read a.rs", "1"), t("⌕ grep foo src", "2"), t("▤ read b.rs", "3")].iter().filter_map(look_kind).collect();
+        assert_eq!(look_row(&g, 80).to_string(), "● Read 2 files, searched 1 pattern");
+        assert!(look_kind(&t("▤ read a.rs", "")).is_none(), "still running");
+        assert!(look_kind(&t("▤ read a.rs", "error: no such file")).is_none(), "failures stay on their own row");
+        assert!(look_kind(&t("✎ edit a.rs (+1 line)", "edited")).is_none(), "edits always show");
     }
 
     #[test]

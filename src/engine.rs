@@ -523,7 +523,7 @@ fn fetch(hub: &Arc<Hub>, m: &Arc<Member>, goal: &str) -> String {
 }
 
 /// After a quiet call outside a turn: call() marked the session working.
-fn settle(hub: &Arc<Hub>, m: &Arc<Member>) {
+pub(crate) fn settle(hub: &Arc<Hub>, m: &Arc<Member>) {
     if !lock(&m.ctl).running {
         *lock(&m.status) = "idle";
         hub.changed();

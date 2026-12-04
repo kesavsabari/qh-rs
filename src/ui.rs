@@ -2135,6 +2135,9 @@ impl App {
                     if let Err(e) = engine::compact(&hub, &m, true) {
                         hub.emit(&m.name, Event::Notice(format!("compact failed: {e}")));
                     }
+                    // compacting called the model outside a turn, which marked the tab working
+                    m.thinking.store(false, std::sync::atomic::Ordering::Relaxed);
+                    engine::settle(&hub, &m);
                     hub.changed();
                 });
             }

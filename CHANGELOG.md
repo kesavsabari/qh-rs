@@ -2,6 +2,25 @@
 
 Each version starts with a one-line summary; the website shows it once the version is no longer recent.
 
+## 0.2.10 — 2026-12-04
+
+Side chats, forks and custom agents, an auto mode that asks less, and a chat screen that's easier to read and copy from.
+
+- **`/btw`: a side chat about one message.** Pick a message and ask about it in a pane beside the chat, without adding turns to the main conversation. The main chat keeps running. Close it to throw it away, or fold it into the main chat as one collapsed block.
+- **`/fork`.** Copy the session at any message and try another way; the original stays as it was. `/undo` and `/diff` work in the fork for the turns before the fork point.
+- **Custom agents.** Put a prompt, tool list and model in `.qh/agents/<name>.md` (or `~/.config/qh/agents/`), then start one with `qh --agent <name>`, open it with `/agents`, or let the agent spawn it.
+- **`/add-dir` and `--add-dir`.** Let a session read and write another folder too. Home, its parents, drive roots, qh's config and secret folders are refused.
+- **Start in your home folder, then `cd`.** When qh starts in home there's no project, so every edit used to ask. Now the folder you or the agent `cd` into becomes the project.
+- **Auto mode asks less.** `2>/dev/null`, writes to temp files and `rm` inside temp folders no longer ask. In the Linux sandbox, `ls ~` and `find ~` work again (secret folders show names only, never contents), and headless Chrome runs sandboxed.
+- **Faster turns.** Reads, searches, fetches and trusted read-only MCP calls in one step run at the same time.
+- **`/context`.** Set the context size per model (`/context 64k`, `/context auto`). vLLM servers now report their real window instead of 32k.
+- **`qh -p` uses the project's model.** Scripts get the model and key you last picked in that project in the TUI.
+- **`past_sessions` search ranks results** and understands several words, OR and word endings.
+- **Team requests: names, done, expiry, amend.** `kesav` finds `kesavsabari`. `tell_team` can list, change, withdraw or expire what you sent, and a request can end as done. A teammate still on 0.2.9 gets changes as a withdraw and a new request.
+- **A cleaner chat.** The text uses the whole window. Edits show the real number of changed lines, and reads show code without line numbers. Replies start with a marker and have space above them. Picker titles are readable, and pickers fit every section.
+- **Drag to copy.** Select text with the mouse and it goes to the clipboard (OSC 52 too, so over ssh as well). Before, qh took the mouse for scrolling and you couldn't select at all.
+- **Background servers.** The sandbox hint now says to start servers with `background=true`, so later commands and the browser can reach them.
+
 ## 0.2.9 — 2026-11-27
 
 qh now starts on a clean Windows, the sandbox and team mode are harder to misuse, releases are checked from build to install, and quitting never waits long on a stuck remote.

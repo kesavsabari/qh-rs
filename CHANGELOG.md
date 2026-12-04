@@ -2,6 +2,22 @@
 
 Each version starts with a one-line summary; the website shows it once the version is no longer recent.
 
+## 0.2.11 — 2026-12-04
+
+A chat that feels alive, an auto mode that judges commands instead of just asking, and rewind, review and export built in.
+
+- **A livelier chat.** A welcome box on start, a spinner with a verb, the elapsed time, tokens so far and "esc to stop", and a "Worked for 12s" line when a turn ends. Tool calls show as `● Verb target` with the result tucked under `⎿`, green when done, red when failed. A run of reads and searches folds to one row ("Read 3 files, searched 2 patterns").
+- **Diffs with line numbers.** Edits show numbered lines with green and red backgrounds, and a summary like "Added 2 lines, removed 1".
+- **Smart approvals in auto mode.** A command auto mode would ask about is first checked by the model; if it is clearly safe for this project (say, removing the build folder), it runs and the chat shows why. Anything on a fixed floor always asks: sudo, disk tools, `git push`, publishing, cloud CLIs, `curl | sh`, removing home. Turn it off with `smart_approvals = false`.
+- **`/rewind`.** Pick an earlier message and go back to it: files, chat or both. The message goes back into the input so you can change it and resend.
+- **`/review`.** Review the working changes, a branch or a GitHub PR.
+- **`/init`.** Writes an `AGENTS.md` for the project from what is actually there.
+- **`/export`.** Save the chat as Markdown, or copy it to the clipboard.
+- **Messages sent mid-turn wait their turn.** They stay pinned under the running turn as "queued" and go in when it finishes.
+- **`/compact` no longer leaves the tab "thinking"** until your next message.
+- **The model knows qh.** It is told its tool groups, how the sandbox refuses things, what the modes mean and which commands to point you to, so it answers questions about qh from fact.
+- **No crash when the terminal closes.** Closing the window or losing ssh used to abort qh instead of saving and exiting.
+
 ## 0.2.10 — 2026-12-04
 
 Side chats, forks and custom agents, an auto mode that asks less, and a chat screen that's easier to read and copy from.

@@ -242,13 +242,23 @@ fn transcript_lines(role: &str, text: &str) -> Vec<Line<'static>> {
 /// Where a request of ours stands, in a row of You asked.
 pub(crate) fn outgoing_side(o: &crate::team::Outgoing) -> String {
     let st = o.status();
-    let words = if o.reply.is_empty() { String::new() } else { format!(": \"{}\"", o.reply) };
+    let words = if o.reply.is_empty() { String::new() } else { format!(": \"{}\"", clip(&o.reply, 60)) };
     let when = crate::team::ago(o.history.last().map_or(o.ts, |h| h.1));
+    if o.expires_at > 0 && st.is_open() && st != Status::Replied {
+        let left = o.expires_at.saturating_sub(crate::team::now());
+        if left == 0 { return "expired · waiting for sync".into() }
+        if left < 86400 {
+            let in_s = if left < 3600 { format!("{}m", left.div_ceil(60)) } else { format!("{}h", left.div_ceil(3600)) };
+            let opened = if o.history.iter().any(|h| h.0 == Status::Seen) { "" } else { ", never opened" };
+            return format!("expires in {in_s}{opened}");
+        }
+    }
     match crate::team::expires_in(o) {
         // from day 12 of 14: say so, and whether they ever opened it
         Some(0) => "two weeks old · still open on their side".into(), // nothing here ends it
         Some(d) => format!("expires in {d}d{}", if o.history.iter().any(|h| h.0 == Status::Seen) { "" } else { ", never opened" }),
         None if st == Status::Expired => format!("expired {when} · s send again · x let it go"),
+        None if st == Status::Done => format!("done{words} · {when}"),
         None if o.reply.starts_with("seen, ") => format!("{} · {when}", o.reply), // it says it all: "seen, back to it 14:00"
         None => format!("{}{words} · {when}", st.as_str()),
     }
@@ -615,7 +625,7 @@ impl TeamView {
                 match k.code {
                     KeyCode::Char('s') | KeyCode::Char('r') if o.status() == Status::Expired => return match crate::team::send_again(o.id) {
                         Ok(_) => Act::Note(format!("sent to {} again, as a new request", o.to)), Err(e) => Act::Err(e) },
-                    KeyCode::Char('x') if o.status().done() => { crate::team::let_go(o.id); return Act::Note("let it go".into()) }
+                    KeyCode::Char('x') if !o.status().is_open() => { crate::team::let_go(o.id); return Act::Note("let it go".into()) }
                     KeyCode::Char('s') => return match crate::team::resend(o.id) { Ok(()) => Act::Note(format!("sent to {} again", o.to)), Err(e) => Act::Err(e) },
                     KeyCode::Char('w') => return match crate::team::withdraw(o.id) { Ok(()) => Act::Note(format!("took back your request to {}; they're told", o.to)), Err(e) => Act::Err(e) },
                     _ => {}
@@ -936,7 +946,7 @@ impl TeamView {
     fn draw_menu(&self, f: &mut Frame, area: Rect, ppl: &[Person], pending: &[crate::team::Incoming], gh: &Gh) {
         let holds = open_holds().len();
         let sent = crate::team::outgoing();
-        let open_sent = sent.iter().filter(|o| !matches!(o.status(), Status::Accepted | Status::Declined | Status::Withdrawn | Status::Expired)).count();
+        let open_sent = sent.iter().filter(|o| o.status().is_open()).count();
         let edits = editing_rows(ppl).len();
         let agree = contracts(ppl).len();
         let unread = crate::team::chat_unread();

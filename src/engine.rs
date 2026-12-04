@@ -1165,18 +1165,71 @@ fn dispatch(hub: &Arc<Hub>, m: &Arc<Member>, name: &str, args: &Value) -> String
         return hub.status_text(m);
     }
     if name == "tell_team" {
-        let (to, text) = (args["to"].as_str().unwrap_or("").trim_start_matches('@'), args["text"].as_str().unwrap_or(""));
-        let (who, session) = to.split_once('/').unwrap_or((to, ""));
-        let session = if session.is_empty() {
-            match crate::team::people().into_iter().find(|p| p.0 == who).and_then(|p| p.3.into_iter().next()) {
-                Some(s) => s,
-                None => return format!("error: {who} isn't a teammate with a session open right now; tell the user"),
+        let act = args["action"].as_str().unwrap_or("send").trim().to_lowercase();
+        let action = if act.is_empty() { "send" } else { act.as_str() };
+        let req_id = || -> Result<u64, String> {
+            args["id"].as_u64()
+                .or_else(|| args["id"].as_str().and_then(|s| s.trim().trim_start_matches('#').parse().ok()))
+                .ok_or_else(|| format!("error: tell_team action \"{action}\" needs integer id"))
+        };
+        return match action {
+            "list" => crate::team::list_outgoing(args["to"].as_str()),
+            "amend" => {
+                let id = match req_id() { Ok(id) => id, Err(e) => return e };
+                let text = args["text"].as_str().unwrap_or("").trim();
+                if text.is_empty() { return "error: tell_team amend needs non-empty text".into() }
+                let full = format!("[from {}'s agent] {text}", crate::team::me().unwrap_or_default());
+                let pk = packet(&args);
+                match crate::team::amend(id, &full, pk.is_object().then_some(pk)) {
+                    Ok(msg) => msg,
+                    Err(e) => format!("error: {e}"),
+                }
             }
-        } else { session.to_string() };
-        return match crate::team::send_packet(who, &session, &format!("[from {}'s agent] {text}", crate::team::me().unwrap_or_default()), &m.name,
-                                              packet(&args)) {
-            Ok(m) => m,
-            Err(e) => format!("error: {e}"),
+            "cancel" | "withdraw" => {
+                let id = match req_id() { Ok(id) => id, Err(e) => return e };
+                match crate::team::withdraw(id) {
+                    Ok(()) => format!("withdrew #{id}: it leaves their Requests list"),
+                    Err(e) => format!("error: {e}"),
+                }
+            }
+            "expire" => {
+                let id = match req_id() { Ok(id) => id, Err(e) => return e };
+                match crate::team::expire(id) {
+                    Ok(msg) => msg,
+                    Err(e) => format!("error: {e}"),
+                }
+            }
+            "send" => {
+                let to = args["to"].as_str().unwrap_or("").trim().trim_start_matches('@');
+                let text = args["text"].as_str().unwrap_or("");
+                if to.is_empty() || text.trim().is_empty() {
+                    return "error: tell_team send needs to and text".into();
+                }
+                let (raw_who, session) = to.split_once('/').unwrap_or((to, ""));
+                let who = match crate::team::resolve_name(raw_who) {
+                    Ok(w) => w,
+                    Err(e) => return format!("error: {e}"),
+                };
+                let session = if session.is_empty() {
+                    match crate::team::people().into_iter().find(|p| p.0 == who).and_then(|p| p.3.into_iter().next()) {
+                        Some(s) => s,
+                        None => return format!("error: {who} isn't a teammate with a session open right now; tell the user"),
+                    }
+                } else { session.to_string() };
+                let expires_at = match args.get("expires_minutes") {
+                    None | Some(Value::Null) => 0,
+                    Some(v) => match v.as_i64() {
+                        Some(mins) if mins > 0 => crate::team::now().saturating_add((mins as u64).saturating_mul(60)),
+                        _ => return "error: expires_minutes must be a positive integer".into(),
+                    },
+                };
+                match crate::team::send_packet_exp(&who, &session, &format!("[from {}'s agent] {text}", crate::team::me().unwrap_or_default()),
+                                                   &m.name, packet(&args), expires_at) {
+                    Ok(msg) => msg,
+                    Err(e) => format!("error: {e}"),
+                }
+            }
+            _ => format!("error: unknown tell_team action \"{action}\". Use send, list, amend, cancel or expire."),
         };
     }
     if name == "promise" {

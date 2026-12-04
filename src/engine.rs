@@ -1033,6 +1033,7 @@ fn call_locked(hub: &Arc<Hub>, m: &Arc<Member>, over: Option<(&str, &str)>, msgs
     }
     let (spent, delta) = { let mut s = lock(&hub.spent); let b = s.cost; s.add(r.usage, price, paid); (s.cost, s.cost - b) };
     if delta > 0.0 && hub.cfg.budget_day > 0.0 { crate::budget::add_day(delta); }
+    crate::team::charge(&m.name, delta);
     if let Some(w) = hub.cost_warn.check(spent, cfg.cost_warn) {
         hub.emit(&m.name, Event::Notice(w));
     }
@@ -1042,6 +1043,13 @@ fn call_locked(hub: &Arc<Hub>, m: &Arc<Member>, over: Option<(&str, &str)>, msgs
 /// Before each model call: past `budget_session`/`budget_day`, ask like a tool would. Ok(true) =
 /// the user said yes for this turn, Ok(false) = under budget, Err = they said no.
 fn budget_gate(hub: &Hub, m: &Member) -> Result<bool, Error> {
+    // a teammate's work past what their team role may spend here: ask, like the budget
+    if let Some(text) = crate::team::over_cap(&m.name) {
+        match hub.ask(m, "budget", &json!({"text": text}), Some(&text)) {
+            crate::hub::Answer::No => return Err(Error::Other(format!("paused: {text} (answered no)"))),
+            _ => crate::team::raise_cap(&m.name),
+        }
+    }
     let (cfg, (rs, rd)) = (&hub.cfg, *lock(&hub.budget_raise));
     if cfg.budget_session <= 0.0 && cfg.budget_day <= 0.0 { return Ok(false) }
     let session = lock(&hub.spent).cost;
@@ -1295,6 +1303,10 @@ fn propose_team_note(hub: &Arc<Hub>, m: &Arc<Member>, text: &str, add: impl FnOn
 }
 
 fn dispatch(hub: &Arc<Hub>, m: &Arc<Member>, name: &str, args: &Value) -> String {
+    // a teammate's accepted work: only what their team role allows (team roles, R5)
+    if let Some(why) = crate::team::scope_block(&m.name, name, args, &m.cwd()) {
+        return format!("error: {why}");
+    }
     let Some(schema) = lock(&m.set).tools.iter().find(|t| t["function"]["name"] == name).cloned() else {
         let names: Vec<String> = lock(&m.set).tools.iter()
             .filter_map(|t| t["function"]["name"].as_str().map(String::from)).collect();

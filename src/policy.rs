@@ -10,8 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use x25519_dalek::StaticSecret;
 
 /// Every action name recognized by roles and limits.
-pub const ACTIONS: [&str; 12] = [
-    "see", "chat", "ask", "ask-auto", "work", "run",
+/// `see` is presence (who's online, session names); `transcripts` is reading their chats.
+/// `web` is fetching pages and browsing in the work they send you.
+pub const ACTIONS: [&str; 14] = [
+    "see", "transcripts", "chat", "ask", "ask-auto", "work", "run", "web",
     "auto-accept", "handover", "promise", "invite", "remove", "grant",
 ];
 
@@ -30,6 +32,10 @@ pub struct Role {
     pub write: Vec<String>,
     #[serde(default)] pub grant_up_to: Option<String>,
     #[serde(default)] pub about: String,
+    /// most their work may cost you, in USD: (per request, per day). None = no cap of the role's.
+    #[serde(default)] pub spend: Option<(f64, f64)>,
+    /// which of your tabs they may send work to (globs on the tab name); empty = any
+    #[serde(default)] pub sessions: Vec<String>,
 }
 
 /// One signed entry in the append-only policy chain.
@@ -84,6 +90,10 @@ pub struct Policy {
     /// people a lead stopped (a suspected stolen key): login -> (by, at). They count as viewer and
     /// their signatures aren't taken until a lead lifts it.
     pub stopped: BTreeMap<String, (String, u64)>,
+    /// paths no role may read or write, leads included (set by a lead with `never`)
+    pub never: Vec<String>,
+    /// grants that lapse: login -> unix seconds; after it they count as member
+    pub expires: BTreeMap<String, u64>,
 }
 
 /// Return the five built-in roles in ascending order of privilege.
@@ -95,15 +105,17 @@ pub fn builtins() -> Vec<Role> {
         write: if rw { vec!["**".into()] } else { vec![] },
         grant_up_to: up.map(Into::into),
         about: about.into(),
+        spend: None,
+        sessions: vec![],
     };
     vec![
-        mk("viewer", &["see", "chat"], false, None, "Can watch and chat, with no file access."),
-        mk("member", &["see", "chat", "ask", "work", "handover"], true, None,
+        mk("viewer", &["see", "transcripts", "chat"], false, None, "Can watch and chat, with no file access."),
+        mk("member", &["see", "transcripts", "chat", "ask", "work", "web", "handover"], true, None,
            "Default teammate: can ask, send work for approval, and hand over."),
-        mk("trusted", &["see", "chat", "ask", "ask-auto", "work", "handover", "promise"], true, None,
+        mk("trusted", &["see", "transcripts", "chat", "ask", "ask-auto", "work", "web", "handover", "promise"], true, None,
            "Trusted teammate: questions are answered automatically and can make promises."),
         mk("maintainer", &[
-            "see", "chat", "ask", "ask-auto", "work", "run",
+            "see", "transcripts", "chat", "ask", "ask-auto", "work", "run", "web",
             "auto-accept", "handover", "promise", "invite", "grant",
         ], true, Some("trusted"),
            "Can run commands, auto-accept work, invite people, and grant up to trusted."),
@@ -268,6 +280,7 @@ fn is_trusted_or_above(policy: &Policy, login: &str) -> bool {
 ///
 /// Stops at the first invalid version, keeping the last valid state and recording
 /// a plain-language reason in `frozen`.
+#[allow(dead_code)] // the plain form; the app uses walk_known
 pub fn walk(
     repo: &str,
     chain: &[Version],
@@ -406,6 +419,23 @@ pub fn walk_known(
                     }
                 }
                 policy.roles.insert(target.to_string(), role_name.to_string());
+                match ver.body.get("until").and_then(Value::as_u64) {
+                    Some(u) => { policy.expires.insert(target.to_string(), u); }
+                    None => { policy.expires.remove(target); }
+                }
+            }
+            "never" => {
+                if !policy.is_lead(&ver.by) {
+                    policy.frozen = Some(format!("{} isn't a lead and can't set never-paths", ver.by));
+                    break;
+                }
+                let Some(paths) = ver.body.get("paths").and_then(Value::as_array)
+                    .and_then(|a| a.iter().map(|p| p.as_str().filter(|p| !p.is_empty() && p.len() <= 200).map(String::from)).collect::<Option<Vec<_>>>())
+                    .filter(|p| p.len() <= 100) else {
+                    policy.frozen = Some(format!("version {} never-paths aren't a list of paths", ver.v));
+                    break;
+                };
+                policy.never = paths;
             }
             "stop" | "unstop" => {
                 let Some(target) = non_empty_str(&ver.body, "login") else {
@@ -459,6 +489,7 @@ pub fn walk_known(
                     break;
                 }
                 policy.roles.remove(target);
+                policy.expires.remove(target);
             }
             "define-role" => {
                 if !policy.is_lead(&ver.by) {
@@ -603,6 +634,7 @@ fn check_grant(policy: &Policy, by: &str, target: &str, new_role_name: &str, v: 
 /// Drops candidates that froze unless all froze, detects rewrites against `known_head`,
 /// breaks equal-length ties by lower hash at the first differing version, and puts
 /// losing-branch versions past the common prefix into `lost`.
+#[allow(dead_code)] // the plain form; the app uses best_known
 pub fn best(
     repo: &str,
     chains: &[Vec<Version>],
@@ -824,6 +856,8 @@ impl Policy {
             read: vec![],
             write: vec![],
             grant_up_to: None,
+            spend: None,
+            sessions: vec![],
             about: String::new(),
         })
     }
@@ -865,10 +899,15 @@ impl Policy {
         Decision::Auto
     }
 
+    /// Their grant had an end date and it has passed (they count as member).
+    pub fn expired(&self, login: &str, now: u64) -> bool {
+        self.expires.get(login).is_some_and(|u| now >= *u)
+    }
+
     /// Check whether `login` may `"read"` or `"write"` a project-relative `path`.
     pub fn may(&self, login: &str, kind: &str, path: &str, limit: Option<&Limit>) -> bool {
         let Some(norm) = normalize_path(path) else { return false; };
-        if ALWAYS_OFF.iter().any(|pat| glob(pat, &norm)) { return false; }
+        if ALWAYS_OFF.iter().copied().chain(self.never.iter().map(String::as_str)).any(|pat| glob(pat, &norm)) { return false; }
         let role = self.role(login);
         let (role_globs, limit_allow, limit_deny): (&[String], Option<&[String]>, &[String]) = match kind {
             "read" => (&role.read, limit.and_then(|l| l.read.as_deref()), limit.map_or(&[], |l| l.deny_read.as_slice())),
@@ -880,11 +919,6 @@ impl Policy {
             if !allowed.iter().any(|pat| glob(pat, &norm)) { return false; }
         }
         !limit_deny.iter().any(|pat| glob(pat, &norm))
-    }
-
-    /// Match a project-relative path against a glob pattern without regex.
-    pub fn glob(pattern: &str, path: &str) -> bool {
-        glob(pattern, path)
     }
 
     /// Summarize a role's capabilities in one plain-language line.
@@ -920,6 +954,10 @@ impl Policy {
         }
 
         if has("run") { parts.push("run commands".into()); }
+        if has("web") && has("work") { parts.push("use the web".into()); }
+        if has("see") && !has("transcripts") { parts.push("see who's online (not their chats)".into()); }
+        if let Some((r, d)) = role.spend { parts.push(format!("spend up to ${r:.2} a request, ${d:.2} a day")); }
+        if !role.sessions.is_empty() { parts.push(format!("only in tabs {}", role.sessions.join(", "))); }
         if has("handover") { parts.push("hand over".into()); }
         if has("promise") { parts.push("make promises".into()); }
         if has("invite") { parts.push("invite".into()); }
@@ -1151,6 +1189,8 @@ mod tests {
             read: vec!["**".into()],
             write: vec!["src/api/**".into()],
             grant_up_to: None,
+            spend: None,
+            sessions: vec![],
             about: "Works on the API folder.".into(),
         };
         let v2 = make_ver(&alice, 2, &h1, "define-role", "alice", 1010, json!({ "role": custom }));
@@ -1183,6 +1223,8 @@ mod tests {
             read: vec!["docs/**".into()],
             write: vec!["docs/**".into()],
             grant_up_to: None,
+            spend: None,
+            sessions: vec![],
             about: String::new(),
         };
         let v2 = make_ver(&alice, 2, &h1, "define-role", "alice", 1010, json!({ "role": custom }));
@@ -1211,6 +1253,8 @@ mod tests {
             read: vec![],
             write: vec![],
             grant_up_to: None,
+            spend: None,
+            sessions: vec![],
             about: String::new(),
         };
         let v2_redef = make_ver(&alice, 2, &h1, "define-role", "alice", 1010, json!({ "role": fake_member }));
@@ -1450,7 +1494,7 @@ mod tests {
         assert!(!glob("**/.env*", "foo.env"));
         assert!(glob("?.rs", "a.rs"));
         assert!(!glob("?.rs", "/.rs"));
-        assert!(Policy::glob("src/**", "src/x/y.rs"));
+        assert!(glob("src/**", "src/x/y.rs"));
     }
 
     #[test]

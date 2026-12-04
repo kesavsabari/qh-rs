@@ -203,12 +203,17 @@ impl Roles {
             return today;
         }
         let mut team = self.policy.allowed(login, action, self.limits.get(login), self.stale(now));
-        if self.held.contains_key(login) {
+        let expired = self.policy.expired(login, now);
+        if self.held.contains_key(login) || expired {
             let member = policy::builtins().into_iter().find(|r| r.name == "member").map(|r| r.actions).unwrap_or_default();
             let base = if action == "ask-auto" { "ask" } else { action };
             team = match team {
                 Decision::Deny(w) => Decision::Deny(w),
-                _ if !member.iter().any(|a| a == base) => Decision::Deny(format!("{login}'s role is on hold: two role changes crossed (/roles why {login})")),
+                _ if !member.iter().any(|a| a == base) => Decision::Deny(if expired {
+                    format!("{login}'s {} role has run out (a lead can give it again)", self.policy.role(login).name)
+                } else {
+                    format!("{login}'s role is on hold: two role changes crossed (/roles why {login})")
+                }),
                 Decision::Auto if matches!(action, "work" | "ask" | "auto-accept") => Decision::Ask,
                 d => d,
             };
@@ -711,5 +716,26 @@ mod tests {
         let out = mine.refresh("o/r", "sam", vec![lead.chain.clone()], &key_of, &|_| Some(0), &|_| true, 6);
         assert!(out.iter().any(|l| l.contains("asks you again")), "{out:?}");
         assert_eq!(mine.decide(None, "dave", "work", 6), Decision::Ask);
+    }
+
+    #[test]
+    fn never_paths_bind_leads_and_grants_run_out() {
+        let (k, _, m) = keys();
+        let key_of = |l: &str| m.get(l).cloned();
+        let mut r = Roles::default();
+        r.propose("o/r", &k, "kesav", "genesis", json!({"leads": ["kesav"]}), &key_of, 1).unwrap();
+        r.propose("o/r", &k, "kesav", "never", json!({"paths": ["infra/prod/**"]}), &key_of, 2).unwrap();
+        assert!(!r.policy.may("kesav", "write", "infra/prod/db.tf", None), "even a lead");
+        assert!(r.policy.may("kesav", "write", "infra/dev/db.tf", None));
+        r.propose("o/r", &k, "kesav", "grant", json!({"login": "dave", "role": "maintainer", "until": 1000}), &key_of, 3).unwrap();
+        assert!(matches!(r.decide(None, "dave", "run", 999), Decision::Auto));
+        let late = r.decide(None, "dave", "run", 1000);
+        assert!(matches!(&late, Decision::Deny(w) if w.contains("run out")), "{late:?}");
+        // a grant without an end date clears it
+        r.propose("o/r", &k, "kesav", "grant", json!({"login": "dave", "role": "maintainer"}), &key_of, 4).unwrap();
+        assert!(matches!(r.decide(None, "dave", "run", 5000), Decision::Auto));
+        // the non-lead can't set never-paths
+        let d = StaticSecret::from([2; 32]);
+        assert!(r.clone().propose("o/r", &d, "dave", "never", json!({"paths": []}), &key_of, 5).is_err());
     }
 }

@@ -380,6 +380,8 @@ struct State {
     watching: Option<(String, String, Instant)>, // the teammate's session on screen (login, session), and when it was last drawn
     watch_now: bool,                  // what we hold of it doesn't match theirs: ask again without waiting
     pol: crate::teamroles::Roles,     // team roles: the signed policy we follow, our limits, the audit trail
+    spend_req: HashMap<String, (u64, f64, f64)>, // tab -> (request id, what it cost, extra you allowed)
+    spend_day: HashMap<String, (String, f64)>,   // teammate -> (day, what their work cost today)
 }
 
 /// Bumped whenever team state a client shows may have changed (board read, live line, chat,
@@ -1539,7 +1541,7 @@ pub fn start(cwd: &Path, summary: Summary, hooks: Hooks, background: bool) -> Re
         secret: Some(secret.clone()), my_dms: vec![], my_groups: vec![], my_gmsgs: vec![], groups: HashMap::new(), msgs: vec![],
         msg_ids: Default::default(), chan_unread: HashMap::new(), cleared: HashMap::new(), pinged: vec![],
         dirty: true, running: running.clone(), finished: finished.clone(), watching: None, watch_now: false,
-        pol: crate::teamroles::Roles::load(&repo),
+        pol: crate::teamroles::Roles::load(&repo), spend_req: HashMap::new(), spend_day: HashMap::new(),
     });
     with(&repo, load_private);
     with(&repo, |s| FOCUS.store(s.flow.focus, Relaxed));
@@ -1706,6 +1708,11 @@ pub fn start(cwd: &Path, summary: Summary, hooks: Hooks, background: bool) -> Re
                     if let Some(l) = &line {
                         d["link"] = json!(l.addrs());
                         d["link_ms"] = json!(l.addrs_ms());
+                    }
+                    if s.pol.active() && s.peers.values().filter(|p| p.joined).any(|p| matches!(
+                        s.pol.decide(s.roles.get(&p.login).map(String::as_str), &p.login, "transcripts", now()), crate::policy::Decision::Deny(_))) {
+                        // the board is one copy for the whole team: if anyone may not read chats, none go there
+                        if let Some(o) = d.as_object_mut() { o.remove("transcripts"); }
                     }
                     let plain = d.to_string();
                     if sealed.plain != plain {
@@ -2866,7 +2873,14 @@ the same thing again: it could only repeat itself. If this matters, tell the use
         // work for one of our sessions: it waits in Requests until we accept it, whatever their
         // role and whatever mode the session runs in (a "trusted" teammate's questions skip the
         // queue; their work never does)
-        let work = gate(s, "work", &format!("{}: {}", inc.session, clip_to(bare(&inc.text), 120)));
+        let mut work = gate(s, "work", &format!("{}: {}", inc.session, clip_to(bare(&inc.text), 120)));
+        if s.pol.active() && !matches!(work, crate::policy::Decision::Deny(_)) {
+            let tabs = s.pol.policy.role(login).sessions;
+            if !tabs.is_empty() && !tabs.iter().any(|g| crate::policy::glob(g, &inc.session)) {
+                work = crate::policy::Decision::Deny(format!("their role sends work only to {}", tabs.join(", ")));
+                crate::teamroles::audit(repo, login, "work", &inc.session, &work);
+            }
+        }
         if let crate::policy::Decision::Deny(why) = &work {
             say_locked(repo, s, hooks, format!("dropped {login}'s request to your {}: {why}", inc.session));
             s.seen.insert(login.clone(), id);
@@ -5410,6 +5424,12 @@ fn take_watch(repo: &str, from: &str, v: &Value, live: &mut Live) {
     let Some(Some(key)) = with(repo, |s| s.peers.get(&login).filter(|p| p.pub_key == from && p.joined && login != s.me).and(s.key)) else { return };
     let Some(body) = open_file_msg(&key, v) else { return };
     let session = body["session"].as_str().unwrap_or("").to_string();
+    // their role may show presence but not chats (S5b)
+    let ok = with(repo, |s| !matches!(s.pol.decide(s.roles.get(&login).map(String::as_str), &login, "transcripts", now()), crate::policy::Decision::Deny(_)))
+        .unwrap_or(false);
+    if !ok {
+        return;
+    }
     let now = Instant::now();
     let i = live.watchers.iter().position(|w| w.login == login).unwrap_or_else(|| {
         live.watchers.push(Watcher { login: login.clone(), key: from.to_string(), session: session.clone(), until: now, sent: vec![], before: 0, have: None, at: instant_ago(TR_EVERY) });
@@ -6643,7 +6663,7 @@ pub(crate) mod tests {
             answerer: None, promises: vec![], last_answer: HashMap::new(), unread: 0, dirty: false, flow: Flow::default(), running: Default::default(), finished: Default::default(), watching: None, watch_now: false,
             secret: None, my_dms: vec![], my_groups: vec![], my_gmsgs: vec![], groups: HashMap::new(), msgs: vec![],
             msg_ids: Default::default(), chan_unread: HashMap::new(), cleared: HashMap::new(), pinged: vec![],
-            pol: Default::default(),
+            pol: Default::default(), spend_req: HashMap::new(), spend_day: HashMap::new(),
         }
     }
 
@@ -8305,6 +8325,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_teammates_work_does_only_what_their_role_allows() {
+        let (root, _) = share_repo("scope");
+        let slug = format!("o/scope{}", std::process::id());
+        git(&root, &["remote", "add", "origin", &format!("https://github.com/{slug}.git")]).unwrap();
+        let root = root.canonicalize().unwrap();
+        let kb = x25519_dalek::StaticSecret::from([8; 32]);
+        let keys: HashMap<String, String> = [("bob".to_string(), tc::sign_pub(&kb))].into_iter().collect();
+        let key_of = |l: &str| keys.get(l).cloned();
+        let mut s = state("bob");
+        s.repo = slug.clone();
+        let role = json!({"name": "frontend", "actions": ["see", "chat", "ask", "work"], "read": ["**"], "write": ["src/**"]});
+        s.pol.propose(&slug, &kb, "bob", "genesis", json!({"leads": ["bob"]}), &key_of, now()).unwrap();
+        s.pol.propose(&slug, &kb, "bob", "define-role", json!({"role": role}), &key_of, now()).unwrap();
+        s.pol.propose(&slug, &kb, "bob", "grant", json!({"login": "alice", "role": "frontend"}), &key_of, now()).unwrap();
+        s.active_req.insert("tab-scope".into(), ("alice".into(), 9));
+        STATES.lock().unwrap().get_or_insert_with(HashMap::new).insert(slug.clone(), s);
+        let gate = |tool: &str, a: Value| scope_block("tab-scope", tool, &a, &root);
+        assert_eq!(gate("write_file", json!({"path": "src/new.js"})), None);
+        assert_eq!(gate("read_file", json!({"path": "src/server.js"})), None);
+        assert!(gate("write_file", json!({"path": "docs/x.md"})).is_some(), "outside src/");
+        assert!(gate("edit_file", json!({"path": "src/../../outside/secret.txt"})).is_some(), "out of the project");
+        assert!(gate("read_file", json!({"path": ".env"})).is_some(), "never secrets");
+        assert!(gate("bash", json!({"cmd": "ls"})).is_some(), "no run in the role");
+        assert!(gate("spawn", json!({"name": "w", "task": "t"})).is_some(), "no handing off to a sub-agent");
+        assert!(gate("send_message", json!({"to": "main", "text": "do it"})).is_some(), "nor to another tab");
+        assert!(gate("web_fetch", json!({"url": "https://example.com"})).is_some(), "no web in the role");
+        assert_eq!(gate("todo", json!({})), None);
+        // your own work in the same tab, once theirs is done: no limits
+        with(&slug, |s| s.active_req.clear());
+        assert_eq!(gate("bash", json!({"cmd": "ls"})), None);
+        STATES.lock().unwrap().as_mut().unwrap().remove(&slug);
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
     fn a_teammate_reads_only_shareable_files_inside_the_repo() {
         let (root, out) = share_repo("rules");
         let ok = read(&root, "src/server.js").unwrap();
@@ -8788,7 +8843,7 @@ pub fn roles(repo: &str, arg: &str) -> Result<String, String> {
         let ts: HashMap<String, u64> = s.peers.iter().map(|(l, p)| (l.clone(), p.ts)).collect();
         let seen = |l: &str| if l == me { Some(0) } else { ts.get(l).map(|x| t.saturating_sub(*x) / 86_400) };
         let who = |i: usize| w.get(i).map(|x| x.trim_start_matches('@').to_string()).ok_or("say who".to_string());
-        let mut propose = |s: &mut State, kind: &str, body: Value, done: String| -> Result<String, String> {
+        let propose = |s: &mut State, kind: &str, body: Value, done: String| -> Result<String, String> {
             s.pol.propose(repo, &secret, &me, kind, body, &key_of, t)?;
             s.dirty = true;
             Ok(done)
@@ -8988,4 +9043,152 @@ fn roles_status(s: &State, t: u64) -> String {
         out.push(format!("  yours, waiting for another lead: {} {}", d.kind, clip_to(&d.body.to_string(), 60)));
     }
     out.join("\n")
+}
+
+
+// ---- team roles at the tools: what a teammate's accepted work may do in our session ----
+
+/// The team state whose accepted work runs in `tab`, if any: (repo, from).
+fn work_in(tab: &str) -> Option<(String, String)> {
+    let g = STATES.lock().unwrap();
+    g.as_ref()?.values().find_map(|s| s.active_req.get(tab).map(|(from, _)| (s.repo.clone(), from.clone())))
+}
+
+/// Before a tool runs in `tab`: if it's doing a teammate's work, may their role do this? None = go
+/// ahead. Commands need `run`, and with path limits they can't run at all (nothing walls a
+/// command's writes into folders yet); pages need `web`; files must match their read/write globs.
+pub fn scope_block(tab: &str, tool: &str, a: &Value, cwd: &Path) -> Option<String> {
+    use crate::policy::Decision;
+    let (repo, from) = work_in(tab)?;
+    let root = github_repo_cached(cwd).filter(|(_, slug)| *slug == repo).map(|(r, _)| r);
+    with(&repo, |s| {
+        if !s.pol.active() {
+            return None;
+        }
+        let local = s.roles.get(&from).cloned();
+        let lim = s.pol.limits.get(&from).cloned();
+        let role = s.pol.policy.role(&from);
+        let act = |action: &str| s.pol.decide(local.as_deref(), &from, action, now());
+        let deny = |why: String| {
+            crate::teamroles::audit(&repo, &from, tool, &clip_to(&a.to_string(), 80), &Decision::Deny(why.clone()));
+            Some(format!("{from}'s role doesn't allow this here: {why}. Tell {from} what you couldn't do."))
+        };
+        let path_kind = match tool {
+            "write_file" | "edit_file" | "rename_symbol" => Some("write"),
+            "read_file" | "grep" | "find_references" | "goto_definition" | "hover" => Some("read"),
+            _ => None,
+        };
+        if let Some(kind) = path_kind {
+            let raw = a["path"].as_str().unwrap_or(".");
+            let Some(root) = &root else { return deny("this tab isn't in the team's project".into()) };
+            let Some(rel) = rel_in(root, cwd, raw) else { return deny(format!("{raw} is outside the project")) };
+            let rel = if rel.is_empty() { "**".to_string() } else { rel };
+            if !s.pol.policy.may(&from, kind, &rel, lim.as_ref()) && !(rel == "**" && path_all(&s.pol.policy, &from, kind, lim.as_ref())) {
+                return deny(format!("no {kind} on {rel}"));
+            }
+            return None;
+        }
+        let web = matches!(tool, "web_fetch" | "web_search" | "fetch" | "browse") || crate::browser::TOOLS.contains(&tool);
+        if web {
+            if let Decision::Deny(w) = act("web") { return deny(w) }
+            return None;
+        }
+        // your other tabs' chats
+        if matches!(tool, "read_session" | "list_sessions" | "past_sessions") {
+            if let Decision::Deny(w) = act("transcripts") { return deny(w) }
+            return None;
+        }
+        // nothing that acts on the machine or the team: fine for any role that may send work
+        let harmless = matches!(tool, "todo" | "skill" | "qh_status" | "ask" | "ask_model" | "remember" | "forget" | "recall"
+            | "ask_team" | "read_team_file" | "list_team_files");
+        // the rest acts on the machine (commands, background tasks, MCP, webhooks) or starts work
+        // somewhere no role follows (a sub-agent, another tab): those need `run`
+        if !harmless {
+            if let Decision::Deny(w) = act("run") { return deny(w) }
+            let all = |g: &[String]| g.iter().any(|x| x == "**");
+            if !all(&role.write) || lim.as_ref().is_some_and(|l| l.write.is_some() || !l.deny_write.is_empty()) || !s.pol.policy.never.is_empty() {
+                return deny("their file access is limited to some folders, so commands can't run (a command could write anywhere)".into());
+            }
+        }
+        None
+    }).flatten()
+}
+
+/// Whether a role reaches the whole project for `kind` (a search from the project root).
+fn path_all(p: &crate::policy::Policy, login: &str, kind: &str, lim: Option<&crate::policy::Limit>) -> bool {
+    let r = p.role(login);
+    let globs = if kind == "read" { &r.read } else { &r.write };
+    globs.iter().any(|g| g == "**") && lim.is_none_or(|l| if kind == "read" { l.read.is_none() && l.deny_read.is_empty() } else { l.write.is_none() && l.deny_write.is_empty() })
+        && p.never.is_empty()
+}
+
+/// `raw` (as a tool got it, from `cwd`) relative to the project `root`, '/'-separated; None if outside.
+fn rel_in(root: &Path, cwd: &Path, raw: &str) -> Option<String> {
+    let full = cwd.join(raw);
+    let mut norm = PathBuf::new();
+    for c in full.components() {
+        match c {
+            std::path::Component::ParentDir => { if !norm.pop() { return None } }
+            std::path::Component::CurDir => {}
+            c => norm.push(c),
+        }
+    }
+    // links: judge the real place of the deepest part that exists
+    let mut probe = norm.clone();
+    let mut tail = vec![];
+    while !probe.exists() {
+        tail.push(probe.file_name()?.to_os_string());
+        if !probe.pop() { return None }
+    }
+    let mut real = probe.canonicalize().ok()?;
+    for t in tail.into_iter().rev() { real.push(t) }
+    let root = root.canonicalize().ok()?;
+    let rel = real.strip_prefix(&root).ok()?;
+    Some(rel.to_string_lossy().replace('\\', "/"))
+}
+
+/// Count what a teammate's work in `tab` cost (USD), per request and per day.
+pub fn charge(tab: &str, usd: f64) {
+    if usd <= 0.0 { return }
+    let Some((repo, from)) = work_in(tab) else { return };
+    with(&repo, |s| {
+        let Some((_, id)) = s.active_req.get(tab).cloned() else { return };
+        let day = crate::budget::date(now());
+        let e = s.spend_req.entry(tab.to_string()).or_insert((id, 0.0, 0.0));
+        if e.0 != id { *e = (id, 0.0, 0.0) }
+        e.1 += usd;
+        let d = s.spend_day.entry(from).or_insert((day.clone(), 0.0));
+        if d.0 != day { *d = (day, 0.0) }
+        d.1 += usd;
+    });
+}
+
+/// Past the spend cap of the teammate whose work runs in `tab`: the line to ask with.
+pub fn over_cap(tab: &str) -> Option<String> {
+    let (repo, from) = work_in(tab)?;
+    with(&repo, |s| {
+        if !s.pol.active() { return None }
+        let (per_req, per_day) = s.pol.policy.role(&from).spend?;
+        let (id, req, raised) = s.spend_req.get(tab).cloned().unwrap_or_default();
+        let day = s.spend_day.get(&from).filter(|d| d.0 == crate::budget::date(now())).map_or(0.0, |d| d.1);
+        let _ = id;
+        if req >= per_req + raised {
+            Some(format!("{from}'s request has cost {} here, past the {} a request their role allows. Continue?",
+                crate::usage::dollars(req), crate::usage::dollars(per_req + raised)))
+        } else if day >= per_day + raised {
+            Some(format!("{from}'s work has cost {} here today, past the {} a day their role allows. Continue?",
+                crate::usage::dollars(day), crate::usage::dollars(per_day)))
+        } else {
+            None
+        }
+    }).flatten()
+}
+
+/// You said go on past the cap: one more allowance for this request.
+pub fn raise_cap(tab: &str) {
+    let Some((repo, from)) = work_in(tab) else { return };
+    with(&repo, |s| {
+        let more = s.pol.policy.role(&from).spend.map_or(0.0, |(r, _)| r);
+        if let Some(e) = s.spend_req.get_mut(tab) { e.2 += more }
+    });
 }

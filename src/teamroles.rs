@@ -100,7 +100,7 @@ impl Roles {
         // what we already checked stays checked (the saved chain was checked before it was saved):
         // only versions new to us need today's keys
         let checked: std::collections::BTreeSet<String> = if !self.pin.is_empty() { self.chain.iter().map(|v| policy::hash(repo, v)).collect() } else { Default::default() };
-        let p = policy::best_known(repo, &cands, known.as_deref(), pin.as_deref(), key_of, seen_days, &self.reroots, &checked);
+        let p = policy::best_known(repo, &cands, known.as_deref(), pin.as_deref(), key_of, seen_days, confirmed, &self.reroots, &checked);
         if p.v == 0 {
             // nothing usable: keep the last good policy (R3)
             if let Some(why) = &p.frozen {
@@ -200,6 +200,13 @@ impl Roles {
         combine(action, today, team)
     }
 
+    /// The chain holds an old key for us (we're on a new machine): our changes won't check until
+    /// we rekey. `/roles rekey` signs one with the new key (valid when the host vouches for us, or
+    /// a lead does it for us).
+    pub fn needs_rekey(&self, me: &str, my_key: &str) -> bool {
+        self.active() && self.policy.keys.get(me).is_some_and(|k| k != my_key)
+    }
+
     /// We looked at a held teammate and are happy with their role as the chain has it.
     pub fn clear_hold(&mut self, repo: &str, login: &str) -> bool {
         let had = self.held.remove(login).is_some();
@@ -219,6 +226,17 @@ impl Roles {
         if !genesis && !self.active() {
             return Err(if self.off { "team roles are off on this machine (/roles on)".into() } else { "this team has no roles yet: /roles setup".into() });
         }
+        // record signing keys in the chain, so history still checks after someone changes machines
+        let mut body = body;
+        if genesis {
+            let keys: serde_json::Map<String, Value> = body["leads"].as_array().into_iter().flatten()
+                .filter_map(|l| l.as_str()).filter_map(|l| key_of(l).map(|k| (l.to_string(), Value::String(k)))).collect();
+            body["keys"] = Value::Object(keys);
+        } else if kind == "grant" && self.policy.is_lead(me) && body["key"].is_null() {
+            if let Some(k) = body["login"].as_str().and_then(key_of) {
+                body["key"] = Value::String(k);
+            }
+        }
         let v = Version {
             v: self.policy.v + 1, prev: if genesis { String::new() } else { self.policy.head.clone() },
             kind: kind.into(), by: me.into(), at: now, body, cosign: vec![], sig: String::new(),
@@ -226,7 +244,8 @@ impl Roles {
         let v = policy::sign(repo, secret, v);
         let mut chain = self.chain.clone();
         chain.push(v);
-        let p = policy::walk(repo, &chain, None, key_of, &|_| None, &self.reroots);
+        let checked = self.chain.iter().map(|v| policy::hash(repo, v)).collect();
+        let p = policy::walk_known(repo, &chain, None, key_of, &|_| None, &|_| false, &self.reroots, &checked);
         if let Some(why) = p.frozen {
             return Err(why);
         }
@@ -460,34 +479,69 @@ mod tests {
     }
 
     #[test]
-    fn a_lead_on_a_new_machine_doesnt_freeze_what_we_already_checked() {
+    fn a_lead_on_a_new_machine_rekeys_and_everyone_including_newcomers_follows() {
         let (k, _, m) = keys();
         let key_of = |l: &str| m.get(l).cloned();
         let mut lead = Roles::default();
         lead.propose("o/r", &k, "kesav", "genesis", json!({"leads": ["kesav"]}), &key_of, 1).unwrap();
         lead.propose("o/r", &k, "kesav", "grant", json!({"login": "dave", "role": "trusted"}), &key_of, 2).unwrap();
+        assert!(lead.policy.keys.contains_key("dave"), "a lead's grant records the key");
         let mut mine = Roles::default();
         mine.refresh("o/r", "sam", vec![lead.chain.clone()], &key_of, &|_| Some(0), &|_| true, 3);
         assert_eq!(mine.policy.v, 2);
-        // kesav's new laptop: a new key (pinned through the board as usual), next change signed with it
+        // kesav's new laptop: the board now pins a new key
         let k2 = StaticSecret::from([9; 32]);
+        let pub2 = crate::teamcrypto::sign_pub(&k2);
         let mut m2 = m.clone();
-        m2.insert("kesav".to_string(), crate::teamcrypto::sign_pub(&k2));
+        m2.insert("kesav".to_string(), pub2.clone());
         let key2 = |l: &str| m2.get(l).cloned();
-        let v = Version { v: 3, prev: lead.policy.head.clone(), kind: "grant".into(), by: "kesav".into(), at: 4,
-                          body: json!({"login": "eve", "role": "trusted"}), cosign: vec![], sig: String::new() };
+        assert!(lead.needs_rekey("kesav", &pub2));
+        // a change signed with the new key, without a rekey first, doesn't check
+        let unkeyed = Version { v: 3, prev: lead.policy.head.clone(), kind: "grant".into(), by: "kesav".into(), at: 4,
+                                body: json!({"login": "eve", "role": "trusted"}), cosign: vec![], sig: String::new() };
+        let mut bad = lead.chain.clone();
+        bad.push(policy::sign("o/r", &k2, unkeyed));
+        mine.refresh("o/r", "sam", vec![bad], &key2, &|_| Some(0), &|_| true, 4);
+        assert_eq!(mine.policy.v, 2);
+        // rekey signed with the new key: only when the host vouches for kesav
+        let rk = Version { v: 3, prev: lead.policy.head.clone(), kind: "rekey".into(), by: "kesav".into(), at: 5,
+                           body: json!({"login": "kesav", "key": pub2}), cosign: vec![], sig: String::new() };
         let mut chain = lead.chain.clone();
-        chain.push(policy::sign("o/r", &k2, v));
-        // after a restart too: the saved chain counts as checked
-        let mut restarted = Roles { chain: mine.chain.clone(), pin: mine.pin.clone(), ..Default::default() };
-        for r in [&mut mine, &mut restarted] {
-            r.refresh("o/r", "sam", vec![chain.clone()], &key2, &|_| Some(0), &|_| true, 5);
-            assert_eq!(r.policy.v, 3, "{:?}", r.policy.frozen);
-            assert_eq!(r.policy.role("eve").name, "trusted");
-        }
-        // someone new still checks every version against today's keys (and the old ones fail)
+        chain.push(policy::sign("o/r", &k2, rk));
+        let mut unvouched = mine.clone();
+        unvouched.refresh("o/r", "sam", vec![chain.clone()], &key2, &|_| Some(0), &|_| false, 5);
+        assert_eq!(unvouched.policy.v, 2);
+        let mut after = mine.clone();
+        after.chain = chain.clone();
+        after.policy = policy::walk_known("o/r", &chain, None, &key2, &|_| None, &|_| true, &[], &Default::default());
+        assert_eq!(after.policy.v, 3, "{:?}", after.policy.frozen);
+        after.propose("o/r", &k2, "kesav", "grant", json!({"login": "eve", "role": "trusted"}), &key2, 6).unwrap();
+        // someone new, after a restart, and the one who'd seen it all: the same answer
         let mut fresh = Roles::default();
-        fresh.refresh("o/r", "zoe", vec![chain], &key2, &|_| Some(0), &|_| true, 5);
-        assert!(fresh.policy.v < 3);
+        fresh.refresh("o/r", "zoe", vec![after.chain.clone()], &key2, &|_| Some(0), &|_| true, 7);
+        mine.refresh("o/r", "sam", vec![after.chain.clone()], &key2, &|_| Some(0), &|_| true, 7);
+        for r in [&fresh, &mine] {
+            assert_eq!(r.policy.v, 4, "{:?}", r.policy.frozen);
+            assert_eq!(r.policy.role("eve").name, "trusted");
+            assert_eq!(r.policy.keys.get("kesav"), Some(&pub2));
+        }
+    }
+
+    #[test]
+    fn only_you_or_a_lead_change_your_key() {
+        let (k, d, m) = keys();
+        let key_of = |l: &str| m.get(l).cloned();
+        let mut r = Roles::default();
+        r.propose("o/r", &k, "kesav", "genesis", json!({"leads": ["kesav"]}), &key_of, 1).unwrap();
+        r.propose("o/r", &k, "kesav", "grant", json!({"login": "dave", "role": "maintainer"}), &key_of, 2).unwrap();
+        r.propose("o/r", &k, "kesav", "grant", json!({"login": "eve", "role": "member"}), &key_of, 3).unwrap();
+        // dave (not a lead) can't move eve's key, nor kesav's
+        let mut d1 = r.clone();
+        assert!(d1.propose("o/r", &d, "dave", "rekey", json!({"login": "eve", "key": "x"}), &key_of, 4).is_err());
+        assert!(d1.propose("o/r", &d, "dave", "rekey", json!({"login": "kesav", "key": "x"}), &key_of, 4).is_err());
+        // dave moves his own key with his old one; a lead moves eve's
+        d1.propose("o/r", &d, "dave", "rekey", json!({"login": "dave", "key": "newdave"}), &key_of, 4).unwrap();
+        r.propose("o/r", &k, "kesav", "rekey", json!({"login": "eve", "key": "neweve"}), &key_of, 4).unwrap();
+        assert_eq!(r.policy.keys.get("eve").map(String::as_str), Some("neweve"));
     }
 }

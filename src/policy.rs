@@ -78,6 +78,9 @@ pub struct Policy {
     pub frozen: Option<String>,
     pub pending_reroot: Option<(String, Vec<String>)>,
     pub lost: Vec<Version>,
+    /// signing keys as the chain holds them (login -> key). Old versions are checked with the key
+    /// the chain held then, so a teammate on a new machine (a new key) doesn't break history.
+    pub keys: BTreeMap<String, String>,
 }
 
 /// Return the five built-in roles in ascending order of privilege.
@@ -214,14 +217,19 @@ fn is_valid_custom_role_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// The key to check `login`'s signature with: the one the chain holds, else the pinned one.
+fn key_for(policy: &Policy, key_of: &dyn Fn(&str) -> Option<String>, login: &str) -> Option<String> {
+    policy.keys.get(login).cloned().or_else(|| key_of(login))
+}
+
 fn verify_sig(
-    key_of: &dyn Fn(&str) -> Option<String>,
+    key: Option<String>,
     login: &str,
     sig: &str,
     canon: &[u8],
     what: &str,
 ) -> Result<(), String> {
-    match key_of(login) {
+    match key {
         Some(pk) if crate::teamcrypto::signed_by(&pk, sig, "policy", canon) => Ok(()),
         Some(_) => Err(format!("{what} isn't signed by {login}")),
         None => Err(format!("{what} signer {login} has no known key")),
@@ -245,18 +253,21 @@ pub fn walk(
     lead_seen_days_ago: &dyn Fn(&str) -> Option<u64>,
     accepted_reroots: &[String],
 ) -> Policy {
-    walk_known(repo, chain, pinned_genesis, key_of, lead_seen_days_ago, accepted_reroots, &BTreeSet::new())
+    walk_known(repo, chain, pinned_genesis, key_of, lead_seen_days_ago, &|_| false, accepted_reroots, &BTreeSet::new())
 }
 
 /// Like `walk`, but versions in `known` (hashes this machine already checked) aren't checked
 /// again against today's keys or today's "lead last seen": a lead on a new machine has a new key,
 /// and a lead who comes back after a reroot must not undo it. The hash chain still has to hold.
+/// `host_admin(login)`: the git host says they're a repo admin (lets one rekey themselves).
+#[allow(clippy::too_many_arguments)]
 pub fn walk_known(
     repo: &str,
     chain: &[Version],
     pinned_genesis: Option<&str>,
     key_of: &dyn Fn(&str) -> Option<String>,
     lead_seen_days_ago: &dyn Fn(&str) -> Option<u64>,
+    host_admin: &dyn Fn(&str) -> bool,
     accepted_reroots: &[String],
     known: &BTreeSet<String>,
 ) -> Policy {
@@ -280,10 +291,22 @@ pub fn walk_known(
     if !gen_leads.iter().any(|l| l == &first.by) {
         return freeze(&mut policy, format!("version 1 signer {} isn't in leads", first.by));
     }
+    // keys the genesis lists for its leads (the pinned genesis is the anchor for them)
+    if let Some(m) = first.body.get("keys").and_then(|k| k.as_object()) {
+        for (l, k) in m {
+            if let (true, Some(k)) = (gen_leads.contains(l), k.as_str().filter(|k| !k.is_empty())) {
+                policy.keys.insert(l.clone(), k.to_string());
+            }
+        }
+    }
+    let first_key = key_for(&policy, key_of, &first.by);
     if !known.contains(&gen_hash) {
-        if let Err(e) = verify_sig(key_of, &first.by, &first.sig, &canonical(repo, first), "version 1") {
+        if let Err(e) = verify_sig(first_key.clone(), &first.by, &first.sig, &canonical(repo, first), "version 1") {
             return freeze(&mut policy, e);
         }
+    }
+    if let Some(k) = first_key {
+        policy.keys.entry(first.by.clone()).or_insert(k);
     }
 
     policy.head = gen_hash.clone();
@@ -308,10 +331,25 @@ pub fn walk_known(
         let canon = canonical(repo, ver);
         let ver_hash = hash(repo, ver);
         let checked = known.contains(&ver_hash);
+        let by_key = key_for(&policy, key_of, &ver.by);
         if !checked {
-            if let Err(e) = verify_sig(key_of, &ver.by, &ver.sig, &canon, &format!("version {}", ver.v)) {
-                policy.frozen = Some(e);
-                break;
+            if let Err(e) = verify_sig(by_key.clone(), &ver.by, &ver.sig, &canon, &format!("version {}", ver.v)) {
+                // a teammate on a new machine may move themselves to the new key if the host
+                // vouches they're a repo admin; the version must be signed with that new key
+                let new_key = non_empty_str(&ver.body, "key").map(str::to_string);
+                let self_rekey = ver.kind == "rekey" && non_empty_str(&ver.body, "login") == Some(ver.by.as_str())
+                    && host_admin(&ver.by)
+                    && verify_sig(new_key, &ver.by, &ver.sig, &canon, "").is_ok();
+                if !self_rekey {
+                    policy.frozen = Some(e);
+                    break;
+                }
+            }
+        }
+        // first signature of someone the chain has no key for: remember the key it was checked with
+        if let (false, Some(k)) = (policy.keys.contains_key(&ver.by), by_key) {
+            if ver.kind != "rekey" {
+                policy.keys.insert(ver.by.clone(), k);
             }
         }
         match ver.kind.as_str() {
@@ -327,7 +365,27 @@ pub fn walk_known(
                     policy.frozen = Some(e);
                     break;
                 }
+                // a lead may record the grantee's key (only leads: a key set by someone else could be
+                // used to forge that person's cosign); a key already held changes only by rekey
+                if let Some(k) = non_empty_str(&ver.body, "key") {
+                    if policy.is_lead(&ver.by) && !policy.keys.contains_key(target) {
+                        policy.keys.insert(target.to_string(), k.to_string());
+                    }
+                }
                 policy.roles.insert(target.to_string(), role_name.to_string());
+            }
+            "rekey" => {
+                let (Some(target), Some(key)) = (non_empty_str(&ver.body, "login"), non_empty_str(&ver.body, "key")) else {
+                    policy.frozen = Some(format!("version {} rekey is missing login or key", ver.v));
+                    break;
+                };
+                // yourself (signed with your old key, or the new one if the host vouches), or a lead
+                // for someone else; only a lead touches a lead
+                if target != ver.by && !policy.is_lead(&ver.by) {
+                    policy.frozen = Some(format!("{} can't change {target}'s key", ver.by));
+                    break;
+                }
+                policy.keys.insert(target.to_string(), key.to_string());
             }
             "revoke" => {
                 let Some(target) = non_empty_str(&ver.body, "login") else {
@@ -396,7 +454,7 @@ pub fn walk_known(
                 if let Some(err) = (!checked).then_some(()).and_then(|_| ver
                     .cosign
                     .iter()
-                    .find_map(|cs| verify_sig(key_of, &cs.by, &cs.sig, &canon, &what).err()))
+                    .find_map(|cs| verify_sig(key_for(&policy, key_of, &cs.by), &cs.by, &cs.sig, &canon, &what).err()))
                 {
                     policy.frozen = Some(err);
                     break;
@@ -492,7 +550,7 @@ pub fn best(
     lead_seen_days_ago: &dyn Fn(&str) -> Option<u64>,
     accepted_reroots: &[String],
 ) -> Policy {
-    best_known(repo, chains, known_head, pinned_genesis, key_of, lead_seen_days_ago, accepted_reroots, &BTreeSet::new())
+    best_known(repo, chains, known_head, pinned_genesis, key_of, lead_seen_days_ago, &|_| false, accepted_reroots, &BTreeSet::new())
 }
 
 /// `best` with the hashes this machine already checked (see `walk_known`).
@@ -504,6 +562,7 @@ pub fn best_known(
     pinned_genesis: Option<&str>,
     key_of: &dyn Fn(&str) -> Option<String>,
     lead_seen_days_ago: &dyn Fn(&str) -> Option<u64>,
+    host_admin: &dyn Fn(&str) -> bool,
     accepted_reroots: &[String],
     known: &BTreeSet<String>,
 ) -> Policy {
@@ -519,7 +578,7 @@ pub fn best_known(
 
     let (mut good, mut frozen): (Vec<Cand<'_>>, Vec<Cand<'_>>) = (Vec::new(), Vec::new());
     for chain in chains {
-        let policy = walk_known(repo, chain, pinned_genesis, key_of, lead_seen_days_ago, accepted_reroots, known);
+        let policy = walk_known(repo, chain, pinned_genesis, key_of, lead_seen_days_ago, host_admin, accepted_reroots, known);
         let hashes = chain.iter().map(|v| hash(repo, v)).collect();
         let cand = Cand { chain, hashes, policy };
         if cand.policy.frozen.is_some() { frozen.push(cand); } else { good.push(cand); }
@@ -681,7 +740,7 @@ impl Policy {
         builtin_by_name(name).or_else(|| self.custom.get(name).cloned())
     }
 
-    fn is_lead(&self, login: &str) -> bool {
+    pub fn is_lead(&self, login: &str) -> bool {
         self.roles.get(login).map(|r| r.as_str()) == Some("lead")
     }
 

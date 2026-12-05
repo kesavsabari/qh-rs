@@ -1587,8 +1587,14 @@ impl App {
                         Err(e) => self.err(&a, e),
                     }
                 }
-                crate::teamview::Act::Note(n) => self.note(&a, n),
-                crate::teamview::Act::Err(e) => self.err(&a, e),
+                crate::teamview::Act::Note(n) => {
+                    if let Some(tv) = self.team_view.as_mut() { tv.flash = Some((n.clone(), false)) }
+                    self.note(&a, n)
+                }
+                crate::teamview::Act::Err(e) => {
+                    if let Some(tv) = self.team_view.as_mut() { tv.flash = Some((e.clone(), true)) }
+                    self.err(&a, e)
+                }
             }
             return;
         }
@@ -2814,9 +2820,10 @@ Type /team create to put it on GitHub (private) and invite friends by their GitH
                 }
                 "role" => {
                     // pick a person, then a role
-                    let all: Vec<(String, String)> = crate::team::sessions().into_iter().map(|(who, _, _)| who)
-                        .collect::<std::collections::BTreeSet<_>>().into_iter()
-                        .map(|w| (format!("role {w}"), w)).collect();
+                    // everyone in the team, online or not, sessions open or not
+                    let all: Vec<(String, String)> = crate::team::people().into_iter()
+                        .map(|(w, online, seen, _, role)| (format!("role {w}"), format!("{} {w:<20} {role:<8} {seen}", if online { "●" } else { "○" })))
+                        .collect();
                     if all.is_empty() {
                         return self.err(&a, "usage: /team role <github-username> viewer|member|trusted");
                     }

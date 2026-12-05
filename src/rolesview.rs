@@ -229,7 +229,11 @@ impl RolesPage {
         match k.code {
             KeyCode::Up | KeyCode::Char('k') => self.sel = self.sel.checked_sub(1).unwrap_or(n - 1),
             KeyCode::Down | KeyCode::Char('j') => self.sel = (self.sel + 1) % n,
-            _ if !info.active => return Out::Note("no team roles yet: /roles setup makes you the first lead".into()),
+            KeyCode::Char('s') if !info.active => {
+                let repo = crate::team::repo().unwrap_or_default();
+                return match crate::team::roles(&repo, "setup") { Ok(m) => Out::Note(m), Err(w) => Out::Err(w) };
+            }
+            _ if !info.active => return Out::Note("team roles aren't on yet: press s to set them up (you become the first lead), then n makes a new role".into()),
             _ if !lead && matches!(k.code, KeyCode::Enter | KeyCode::Char('n' | 'e' | 'd')) => return Out::Note("only a lead changes roles".into()),
             KeyCode::Enter if person.is_some() => {
                 let (who, role, _) = person.unwrap_or_default();
@@ -275,6 +279,7 @@ impl RolesPage {
             (Some(e), _) if e.at == 0 && e.new => "type the name (a-z 0-9 -) · ↓ next · Enter sign the role · Esc cancel",
             (Some(_), _) => "↑↓ move · Space tick · ←→ change · Enter sign the role · Esc cancel",
             (_, Some(_)) => "↑↓ pick a role · Enter give it · Esc cancel",
+            _ if crate::team::roles_info().is_some_and(|i| !i.active) => "↑↓ pick · s set up team roles (you become the first lead) · ← menu · Esc back",
             _ => "↑↓ pick · Enter give a role / edit · n new role · e edit · d delete · ← menu · Esc back",
         }
     }
@@ -344,7 +349,7 @@ impl RolesPage {
         for (i, (who, role, desc)) in info.people.iter().enumerate() {
             let here = i == sel;
             lines.push(Line::from(vec![Span::styled(if here { " › " } else { "   " }, theme::bold(theme::orange())),
-                Span::styled(format!("{who:<16}"), theme::bold(theme::ink())), Span::styled(format!("{role:<12}"), theme::fg(theme::orange())),
+                Span::styled(format!("{:<16}", clip(who, 15)), theme::bold(theme::ink())), Span::styled(format!("{role:<12}"), theme::fg(theme::orange())),
                 Span::styled(clip(desc, w.saturating_sub(33)), theme::fg(theme::ink2()))]));
             if here {
                 if let Some((_, p)) = &self.pick {
@@ -361,7 +366,7 @@ impl RolesPage {
             let here = info.people.len() + i == sel;
             let who = info.holders.get(&r.name).map(|v| v.len()).unwrap_or(0);
             lines.push(Line::from(vec![Span::styled(if here { " › " } else { "   " }, theme::bold(theme::orange())),
-                Span::styled(format!("{:<16}", r.name), theme::bold(theme::ink())),
+                Span::styled(format!("{:<16}", clip(&r.name, 15)), theme::bold(theme::ink())),
                 Span::styled(format!("{:<12}", match who { 0 => "nobody".to_string(), 1 => "1 person".into(), n => format!("{n} people") }), theme::fg(theme::dim())),
                 Span::styled(clip(&Policy::default().describe(r), w.saturating_sub(33)), theme::fg(theme::ink2()))]));
         }

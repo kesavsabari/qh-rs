@@ -310,7 +310,7 @@ fn people(hub: &Hub, root: &Path) -> Vec<Person> {
     let mut out = vec![Person { who: String::new(), label: "you".into(), online: true, sessions: mine, unmerged: crate::team::my_unmerged() }];
     for p in crate::team::overview() {
         out.push(Person {
-            label: format!("{}{}{}", p.login, if p.online { String::new() } else { format!("  {}", p.seen) }, if p.view_only { " · view only" } else { "" }),
+            label: format!("{} · {}{}{}", p.login, crate::team::shown_role(&p.login), if p.online { String::new() } else { format!("  {}", p.seen) }, if p.view_only { " · view only" } else { "" }),
             online: p.online,
             sessions: p.sessions.into_iter().map(|s| Session { who: p.login.clone(), name: s.name, status: s.status, topic: s.topic, now: s.now,
                 files: s.files, branch: s.branch, edits: s.edits, waiting: s.waiting, uses: s.uses }).collect(),
@@ -432,6 +432,9 @@ pub struct TeamView {
     menu_at: Rect, // where the menu was drawn, for clicks
     away_shown: bool, // "while you were away" was on screen on Home
     away_done: bool,  // ...and you left Home since: it's not shown again this time
+    /// The last note or error a key gave, shown on the key line till the next key
+    /// (the chat behind the room isn't drawn, so it would go unseen there).
+    pub(crate) flash: Option<(String, bool)>,
 }
 
 impl TeamView {
@@ -503,6 +506,7 @@ impl TeamView {
     }
 
     pub fn key(&mut self, k: KeyEvent, hub: &std::sync::Arc<Hub>, cwd: &Path) -> Act {
+        self.flash = None;
         // writing a message: the keys are the text
         if let Some((to, text)) = self.typing.as_mut() {
             match k.code {
@@ -559,7 +563,7 @@ impl TeamView {
         // the Roles page: its editor and picker take every key; the list takes its own
         if self.tab == ROLES && !self.in_menu {
             let mine = self.roles.busy() || matches!(k.code, KeyCode::Up | KeyCode::Down | KeyCode::Enter
-                | KeyCode::Char('j' | 'k' | 'n' | 'e' | 'd'));
+                | KeyCode::Char('j' | 'k' | 'n' | 'e' | 'd' | 's'));
             if mine {
                 return match self.roles.key(k, &Self::root(cwd)) {
                     crate::rolesview::Out::None => Act::None,
@@ -966,7 +970,11 @@ impl TeamView {
         };
         let keys = if self.later.is_some() || self.typing.is_some() || (self.tab == ROLES && self.roles.busy()) { keys.to_string() }
                    else { format!("f {} · {keys}", if crate::team::focusing().is_some() { "stop focusing" } else { "focus" }) };
-        f.render_widget(Paragraph::new(Line::styled(format!(" {keys}"), Style::new().fg(theme::dim()))), hint);
+        let line = match &self.flash {
+            Some((m, err)) => Line::styled(format!(" {}", m.replace('\n', " · ")), Style::new().fg(if *err { theme::removed() } else { theme::ink() })),
+            None => Line::styled(format!(" {keys}"), Style::new().fg(theme::dim())),
+        };
+        f.render_widget(Paragraph::new(line), hint);
     }
 
     /// The menu: each page with a count at the right and a grey line of what's in it.
@@ -1423,8 +1431,13 @@ impl TeamView {
                          Style::new().fg(if s.topic.is_empty() { theme::dim() } else { theme::ink() })),
         ];
         if !s.who.is_empty() {
-            // what your agent sends them alone
-            let trusted = crate::team::role_of(&s.who) == "trusted";
+            // their role, and what your agent sends them alone (as really decided here)
+            use crate::policy::Decision;
+            let team_on = crate::team::roles_info().is_some_and(|i| i.active);
+            lines.push(Line::from(vec![Span::styled("role ", theme::fg(theme::dim())),
+                Span::styled(crate::team::shown_role(&s.who), theme::bold(theme::orange())),
+                Span::styled(if team_on { " · team role (Roles page)" } else { " · your own rule (/team role)" }, theme::fg(theme::dim()))]));
+            let trusted = !matches!(crate::team::may(&s.who, "promise"), Decision::Deny(_));
             let topics = crate::team::topics(&s.who);
             lines.push(Line::from(vec![Span::styled("✓ ", theme::fg(theme::dim())), Span::styled("facts from the code", theme::fg(theme::ink2())),
                                        Span::styled(" · everyone gets these", theme::fg(theme::dim()))]));
@@ -1433,10 +1446,14 @@ impl TeamView {
                                 Span::styled(if topics.is_empty() { " · on anything (+ to pick topics)".to_string() } else { format!(" · on: {}", topics.join(", ")) }, theme::fg(theme::dim()))])
             } else {
                 Line::from(vec![Span::styled("✗ ", theme::fg(theme::dim())), Span::styled("promises", theme::fg(theme::ink2())),
-                                Span::styled(" · wait for you (t trusts them)", theme::fg(theme::dim()))])
+                                Span::styled(if team_on { " · wait for you (their role has no promises)" } else { " · wait for you (t trusts them)" }, theme::fg(theme::dim()))])
             });
-            lines.push(Line::from(vec![Span::styled("✗ ", theme::fg(theme::dim())), Span::styled("handovers", theme::fg(theme::ink2())),
-                                       Span::styled(" · always you, no matter what", theme::fg(theme::dim()))]));
+            lines.push(match crate::team::may(&s.who, "handover") {
+                Decision::Deny(_) => Line::from(vec![Span::styled("✗ ", theme::fg(theme::dim())), Span::styled("handovers", theme::fg(theme::ink2())),
+                                       Span::styled(" · their role can't hand you work", theme::fg(theme::dim()))]),
+                _ => Line::from(vec![Span::styled("✗ ", theme::fg(theme::dim())), Span::styled("handovers", theme::fg(theme::ink2())),
+                                       Span::styled(" · always you, no matter what", theme::fg(theme::dim()))]),
+            });
             let fo = crate::team::focus_of(&s.who);
             if fo > crate::team::now() { lines.push(Line::styled(format!("◐ focusing till {}", crate::team::clock(fo)), theme::fg(theme::ink2()))) }
         }
@@ -1692,6 +1709,94 @@ mod flow_screen_tests {
     }
 
     #[test]
+    fn new_role_before_roles_are_set_up_says_why_and_s_sets_them_up() {
+        let (_env, repo, hub, cwd) = demo("rolesfirst");
+        crate::team::tests::demo_secret(&repo);
+        let mut v = TeamView::open(&cwd);
+        v.tab = ROLES;
+        let s = screen(&mut v, &hub, &cwd);
+        assert!(s.contains("+ new role") && s.contains("s set up team roles"), "{s}");
+        // n on "+ new role" with no roles yet: a note that says what to do, and the room shows it
+        let m = match key(&mut v, &hub, &cwd, KeyCode::Char('n')) { Act::Note(m) => m, _ => panic!("n said nothing") };
+        assert!(m.contains("press s"), "{m}");
+        v.flash = Some((m, false));
+        let s = screen(&mut v, &hub, &cwd);
+        assert!(s.contains("press s to set them up"), "the note must show inside the room: {s}");
+        // s: roles on, you the lead; then n opens the new-role checklist
+        match key(&mut v, &hub, &cwd, KeyCode::Char('s')) { Act::Note(m) => assert!(m.contains("team roles are on"), "{m}"), _ => panic!("s didn't set up") }
+        assert!(v.flash.is_none(), "a key clears the last note");
+        key(&mut v, &hub, &cwd, KeyCode::Char('n'));
+        let s = screen(&mut v, &hub, &cwd);
+        assert!(s.contains("NEW ROLE"), "{s}");
+        crate::team::tests::drop_demo(&repo);
+    }
+
+    #[test]
+    fn a_role_defined_from_the_prompt_still_sees_and_chats() {
+        let (_env, repo, _hub, _cwd) = demo("rolesdefine");
+        crate::team::tests::demo_secret(&repo);
+        crate::team::roles(&repo, "setup").unwrap();
+        crate::team::roles(&repo, "define builder run,work write=src/**").unwrap();
+        crate::team::roles(&repo, "sam builder").unwrap();
+        let why = crate::team::roles(&repo, "why sam").unwrap();
+        for (act, want) in [("see", "yes"), ("chat", "yes"), ("work", "asks"), ("run", "yes"), ("promise", "no")] {
+            let line = why.lines().find(|l| l.trim_start().starts_with(&format!("{act} "))).unwrap_or_default();
+            assert!(line.contains(want), "{act}: {line}\n{why}");
+        }
+        crate::team::tests::drop_demo(&repo);
+    }
+
+    #[test]
+    fn every_roles_command_answers_sensibly() {
+        let (_env, repo, _hub, _cwd) = demo("sweep");
+        crate::team::tests::demo_secret(&repo);
+        let ok = |a: &str| crate::team::roles(&repo, a).unwrap_or_else(|e| panic!("/roles {a}: {e}"));
+        let err = |a: &str| crate::team::roles(&repo, a).expect_err(a);
+        // before setup: changes say to set up first, nothing half-happens
+        assert!(err("sam trusted").contains("/roles setup"));
+        assert!(err("define x see").contains("/roles setup"));
+        assert!(ok("why sam").starts_with("sam: your own rule, trusted"));
+        assert!(err("setup ghost").contains("hasn't joined"));
+        ok("setup");
+        assert!(err("setup").contains("already has roles"));
+        // every teammate is listed, the offline one too
+        let st = ok("");
+        assert!(st.contains("priya") && st.contains("sam") && st.contains("ravi"), "{st}");
+        assert_eq!(crate::team::people().len(), 3);
+        ok("ravi viewer");
+        assert_eq!(crate::team::shown_role("ravi"), "viewer");
+        assert!(crate::team::people().iter().any(|p| p.0 == "ravi" && p.4 == "viewer"), "people() shows the team role");
+        ok("ravi member");
+        assert!(err("priya trusted for=xd").contains("for=<days>"));
+        assert!(ok("priya trusted for=3d").contains("until"));
+        // a defined role: files limited, sees and chats
+        ok("define reviewer ask,web read=docs/**");
+        ok("priya reviewer");
+        let t = ok("test priya read docs/a.md");
+        assert!(t.contains("read docs/a.md: true") && !t.contains("Deny"), "{t}");
+        // no write= given: it writes no wider than it reads
+        let t = ok("test priya write src/a.rs");
+        assert!(t.contains("read src/a.rs: false") && t.contains("write src/a.rs: false"), "{t}");
+        assert!(err("test priya bogus").contains("no action bogus"));
+        assert!(ok("why priya see").contains("yes"));
+        ok("delete reviewer");
+        assert_eq!(crate::team::shown_role("priya"), "member");
+        assert!(err("delete nosuch").contains("doesn't exist"));
+        // never-paths hold for everyone
+        ok("never secrets/**,.env");
+        assert!(ok("test sam read .env").contains("read .env: false"));
+        ok("never");
+        assert!(err("kesav viewer").contains("own role"));
+        assert!(err("local sam bogus").starts_with("usage"));
+        // your old per-person rule while team roles are on says it can only narrow
+        let m = crate::team::set_role(&repo, "ravi", "trusted").unwrap();
+        assert!(m.starts_with("ravi is now trusted") && m.contains("only make it stricter"), "{m}");
+        let m = crate::team::set_role(&repo, "nobody", "viewer").unwrap();
+        assert!(m.contains("isn't in the team yet"), "{m}");
+        crate::team::tests::drop_demo(&repo);
+    }
+
+    #[test]
     fn esc_goes_home_first_and_closes_from_there() {
         let (_env, repo, hub, cwd) = demo("escape");
         let mut v = TeamView { tab: OUTGOING, scroll: 3, ..TeamView::default() };
@@ -1923,12 +2028,24 @@ mod flow_screen_tests {
         key(&mut v, &hub, &cwd, KeyCode::Down); // priya's ui, then sam's
         let s = screen(&mut v, &hub, &cwd);
         keep("9-people-sam", &s);
+        ok(&s, &["role trusted", "your own rule"]);
         ok(&s, &["sam · ui", "facts from the code", "promises", "on: refunds", "handovers", "always you, no matter what", "◐ focusing till"]);
         // + adds a topic, t stops trusting
         key(&mut v, &hub, &cwd, KeyCode::Char('+'));
         for c in "payouts".chars() { key(&mut v, &hub, &cwd, KeyCode::Char(c)); }
         assert!(matches!(key(&mut v, &hub, &cwd, KeyCode::Enter), Act::Note(n) if n.contains("about payouts")));
         assert_eq!(crate::team::topics("sam"), ["refunds", "payouts"]);
+        // with team roles on, the card shows the team role and what it really allows
+        crate::team::tests::demo_secret(&repo);
+        crate::team::roles(&repo, "setup").unwrap();
+        crate::team::roles(&repo, "sam viewer").unwrap();
+        key(&mut v, &hub, &cwd, KeyCode::Esc);
+        v.tab = 0; v.detail = false;
+        key(&mut v, &hub, &cwd, KeyCode::Enter);
+        key(&mut v, &hub, &cwd, KeyCode::Down);
+        let s = screen(&mut v, &hub, &cwd);
+        keep("9b-people-sam-team-roles", &s);
+        ok(&s, &["sam · viewer", "role viewer", "team role", "their role has no promises", "their role can't hand you work"]);
         crate::team::tests::drop_demo(&repo);
     }
 }

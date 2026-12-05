@@ -1189,13 +1189,23 @@ pub fn set_role(repo: &str, login: &str, role: &str) -> Result<String, String> {
     let p = per_repo("team-roles", repo);
     let _ = std::fs::create_dir_all(p.parent().unwrap_or(&p));
     std::fs::write(&p, serde_json::to_string(&roles).unwrap_or_default()).map_err(|e| e.to_string())?;
-    with(repo, |s| {
+    let extra = with(repo, |s| {
         s.roles = roles;
         s.dirty = true;
-    });
+        let mut extra = String::new();
+        if !s.peers.contains_key(login) {
+            extra += &format!("\n{login} isn't in the team yet: this applies once they join.");
+        }
+        if s.pol.active() {
+            extra += &format!("\nTeam roles are on: their team role ({}) still decides, and this rule of yours can only make it stricter here.",
+                s.pol.policy.role(login).name);
+        }
+        extra
+    }).unwrap_or_default();
     // topics narrow a trust: with the trust gone they mean nothing, and must not come back with the next one
     if role != "trusted" { forget_topics(repo, login) }
-    Ok(format!("{login} is now a {role} in your sessions: {}", role_help(role)))
+    let as_ = if role == "trusted" { "trusted".to_string() } else { format!("a {role}") };
+    Ok(format!("{login} is now {as_} in your sessions: {}{extra}", role_help(role)))
 }
 
 fn load_key(repo: &str) -> Option<Key> {
@@ -3685,6 +3695,19 @@ pub fn set_topic(login: &str, topic: &str, remove: bool) -> Result<String, Strin
     }
 }
 
+/// The role a teammate is shown with: their team role when team roles are in force here,
+/// else your own rule for them (viewer, member or trusted).
+pub fn shown_role(login: &str) -> String {
+    cur(|s| if s.pol.active() { s.pol.policy.role(login).name }
+            else { s.roles.get(login).cloned().unwrap_or_else(|| "member".into()) }).unwrap_or_default()
+}
+
+/// What a teammate may do on this machine, as it is really decided (team roles and your own rules).
+pub fn may(login: &str, action: &str) -> crate::policy::Decision {
+    cur(|s| s.pol.decide(s.roles.get(login).map(String::as_str), login, action, now()))
+        .unwrap_or(crate::policy::Decision::Deny("team mode is off".into()))
+}
+
 /// Our role for a teammate: viewer, member or trusted.
 pub fn role_of(login: &str) -> String {
     cur(|s| s.roles.get(login).cloned().unwrap_or_else(|| "member".into())).unwrap_or_default()
@@ -4184,7 +4207,7 @@ pub fn people() -> Vec<(String, bool, String, Vec<String>, String)> {
             format!("{}{}", if p.online { "online".to_string() } else { ago(p.ts) },
                 if s.pins.get(&p.login).is_some_and(|k| k.2) { "" } else { ", key not confirmed by GitHub" }),
             p.sessions.iter().map(|(n, _, _)| n.clone()).collect(),
-            s.roles.get(&p.login).cloned().unwrap_or_else(|| "member".into()),
+            if s.pol.active() { s.pol.policy.role(&p.login).name } else { s.roles.get(&p.login).cloned().unwrap_or_else(|| "member".into()) },
         )).collect()
     }).unwrap_or_default()
 }
@@ -4230,7 +4253,7 @@ pub fn overview() -> Vec<PersonView> {
                 v.uses = uses_view(p.uses.get(n));
                 v
             }).collect(),
-            view_only: s.roles.get(&p.login).is_some_and(|r| r == "viewer"),
+            view_only: matches!(s.pol.decide(s.roles.get(&p.login).map(String::as_str), &p.login, "work", now()), crate::policy::Decision::Deny(_)),
             unmerged: unmerged_view(&p.unmerged),
         }).collect()
     }).unwrap_or_default()
@@ -5005,18 +5028,6 @@ pub fn transcript_rows(login: &str, session: &str) -> Vec<(String, String)> {
         }
         s.peers.get(&login).and_then(|p| p.transcripts.get(session)).cloned()
     }).flatten().unwrap_or_default()
-}
-
-/// Teammates' sessions as (login, session, label), online people first.
-pub fn sessions() -> Vec<(String, String, String)> {
-    cur(|s| {
-        let mut peers: Vec<&Peer> = s.peers.values().filter(|p| p.joined).collect();
-        peers.sort_by_key(|p| (!p.online, p.login.clone()));
-        peers.iter().flat_map(|p| p.sessions.iter().map(|(n, st, role)| (
-            p.login.clone(), n.clone(),
-            format!("{n}  {st}{}{}", if role.is_empty() { String::new() } else { format!(" · {role}") }, if p.online { "" } else { "  (offline)" }),
-        ))).collect()
-    }).unwrap_or_default()
 }
 
 pub fn transcript(login: &str, session: &str) -> Result<String, String> {
@@ -9032,8 +9043,9 @@ pub fn roles(repo: &str, arg: &str) -> Result<String, String> {
                 let local = s.roles.get(&login).cloned();
                 let acts: Vec<&str> = if rest.len() > 1 { vec![rest[1]] } else { crate::policy::ACTIONS.to_vec() };
                 let role = s.pol.policy.role(&login);
-                let mut out = vec![format!("{login}: team role {}{}", role.name,
-                    if s.pol.active() { String::new() } else { " (team roles not in force here: your own rules apply)".into() })];
+                let mut out = vec![if s.pol.active() { format!("{login}: team role {}", role.name) } else {
+                    format!("{login}: your own rule, {} (team roles not in force here)", local.as_deref().unwrap_or("member"))
+                }];
                 for a in acts {
                     let d = s.pol.decide(local.as_deref(), &login, a, t);
                     out.push(format!("  {a:<12} {}", match d { Decision::Auto => "yes, on its own".to_string(), Decision::Ask => "asks you first".into(), Decision::Deny(w) => format!("no: {w}") }));
@@ -9042,8 +9054,13 @@ pub fn roles(repo: &str, arg: &str) -> Result<String, String> {
             }
             ["test", _, action, path @ ..] => {
                 let login = who(1)?;
-                let d = s.pol.decide(s.roles.get(&login).map(String::as_str), &login, action, t);
-                let mut out = format!("{login} {action}: {d:?}");
+                let files = matches!(*action, "read" | "write");
+                if !files && !crate::policy::ACTIONS.contains(action) {
+                    return Err(format!("no action {action}: one of read, write, {}", crate::policy::ACTIONS.join(", ")));
+                }
+                let mut out = if files { format!("{login}, files:") } else {
+                    format!("{login} {action}: {:?}", s.pol.decide(s.roles.get(&login).map(String::as_str), &login, action, t))
+                };
                 if let Some(p) = path.first() {
                     let lim = s.pol.limits.get(&login);
                     out += &format!("\n  read {p}: {}\n  write {p}: {}", s.pol.policy.may(&login, "read", p, lim), s.pol.policy.may(&login, "write", p, lim));
@@ -9051,7 +9068,12 @@ pub fn roles(repo: &str, arg: &str) -> Result<String, String> {
                 Ok(out)
             }
             ["define", name, actions, rest @ ..] => {
-                let mut role = json!({"name": name, "actions": actions.split(',').map(str::trim).filter(|a| !a.is_empty()).collect::<Vec<_>>(),
+                // everyone in the team sees it and chats, as before roles; the list adds to that
+                let mut acts: Vec<&str> = vec!["see", "chat"];
+                for a in actions.split(',').map(str::trim) {
+                    if !a.is_empty() && !acts.contains(&a) { acts.push(a) }
+                }
+                let mut role = json!({"name": name, "actions": acts,
                                       "read": ["**"], "write": ["**"]});
                 for r in rest {
                     match r.split_once('=') {
@@ -9069,6 +9091,8 @@ pub fn roles(repo: &str, arg: &str) -> Result<String, String> {
                         _ => return Err(format!("don't know {r}: use read=a/**,b write=src/** up-to=<role> tabs=<tab,…> spend=<request>,<day>")),
                     }
                 }
+                // no write= given: it writes no wider than it reads
+                if !rest.iter().any(|r| r.starts_with("write=")) { role["write"] = role["read"].clone() }
                 let desc = s.pol.policy.describe(&serde_json::from_value(role.clone()).map_err(|e| e.to_string())?);
                 propose(s, "define-role", json!({"role": role}), format!("role {name} defined: {desc}"))
             }
